@@ -205,9 +205,9 @@ function corridorCard(d) {
   return { text: esc('Corridor request: ' + d.country + ' (' + FLOW_NAMES[d.flow] + ', ' + d.volume + ') from ' + d.email), blocks: blocks }
 }
 
-// Email, phone and website on one line under the summary
-const contact = (email, phone, site) => ['<mailto:' + email + '|' + esc(email) + '>', esc(phone),
-  '<' + esc(site) + '|' + esc(site.replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/\/$/, '')) + '>'].filter(Boolean).join('  ·  ')
+// Email and website on one line under the summary, the phone on the line after it
+const contact = (email, phone, site) => '<mailto:' + email + '|' + esc(email) + '>  ·  <' + esc(site) + '|' +
+  esc(site.replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/\/$/, '')) + '>' + (phone ? '\n' + esc(phone) : '')
 const field = (label, value) => ({ type: 'mrkdwn', text: '*' + label + '*\n' + (value || '-') })
 // The company's favicon beside the summary (dropped again if Slack can't fetch it, see notify)
 const withLogo = (block, domain) => Object.assign(block, { accessory: { type: 'image', alt_text: domain,
