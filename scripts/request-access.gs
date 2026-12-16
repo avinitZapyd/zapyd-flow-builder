@@ -8,7 +8,7 @@
  *
  * Setup (about 10 minutes):
  *   1. Create a Google Sheet. Open Extensions > Apps Script, delete the sample code and paste this file.
- *   2. Project Settings > Script Properties (the script also calls dns.google, which needs no key):
+ *   2. Project Settings > Script Properties (the script also calls dns.google and the public RDAP registries, which need no key):
  *        BREVO_API_KEY          Brevo API key (the one atlas uses works)
  *        BREVO_OTP_TEMPLATE_ID  a Brevo transactional template that shows {{ params.email_verification_otp }}
  *        SLACK_WEBHOOK_URL      a Slack Incoming Webhook for the channel that gets the cards (optional)
@@ -178,7 +178,18 @@ function append(name, headers, row) {
   }
 }
 
-// ── Mail check: a work email's domain must take email. MX records over Google's DNS-over-HTTPS, no key, cached 6 hours ──
+// ── Company facts from public records, no API key: when the email domain was registered (RDAP, from the registry) and who hosts its
+// email (MX records over Google's DNS-over-HTTPS). A big company usually has an old domain and often an enterprise
+// mail gateway; a new domain is worth a second look. Both are cached for 6 hours and any failure shows "-" ──
+const MAIL_HOSTS = [
+  [/google(mail)?\.com$/, 'Google Workspace'], [/outlook\.com$/, 'Microsoft 365'], [/pphosted\.com$|ppe-hosted\.com$/, 'Proofpoint (enterprise gateway)'],
+  [/mimecast\.com$/, 'Mimecast (enterprise gateway)'], [/iphmx\.com$/, 'Cisco Secure Email (enterprise gateway)'],
+  [/barracudanetworks\.com$/, 'Barracuda (security gateway)'], [/zoho\.(com|in|eu)$/, 'Zoho Mail'], [/qq\.com$/, 'Tencent Exmail'],
+  [/mxhichina\.com$|aliyun\.com$/, 'Alibaba Mail'], [/awsapps\.com$|amazonaws\.com$/, 'Amazon WorkMail'], [/messagingengine\.com$/, 'Fastmail'],
+  [/messagelabs\.com$/, 'Broadcom Email Security (enterprise gateway)'], [/trendmicro\.(com|eu)$/, 'Trend Micro (security gateway)'],
+  [/secureserver\.net$/, 'GoDaddy'], [/titan\.email$/, 'Titan'], [/hostinger\.(com|in)$/, 'Hostinger'], [/yandex\.(net|ru)$/, 'Yandex 360'],
+]
+
 // The domain's mail servers, [] when it has none (it can't receive email), or null when DNS can't be reached
 function mxLookup(domain) {
   const cache = CacheService.getScriptCache(), key = 'mx:' + domain, hit = cache.get(key)
@@ -199,18 +210,61 @@ function mxLookup(domain) {
 // False only when DNS answered and the domain takes no mail; a DNS outage lets the visitor through
 const mailHosts = domain => { const h = mxLookup(domain); return h === null || h.length > 0 }
 
+function company(domain) {
+  const cache = CacheService.getScriptCache(), key = 'co:' + domain, hit = cache.get(key)
+  if (hit) return JSON.parse(hit)
+  const hosts = mxLookup(domain) || [], first = hosts[0] || ''
+  const known = MAIL_HOSTS.filter(([re]) => hosts.some(h => re.test(h))).map(([, name]) => name)[0]
+  const mail = known || (!first ? '-' : first.endsWith('.' + domain) || first === domain ? 'Own mail server' : esc(first.split('.').slice(-2).join('.')))
+  const out = { since: registered(domain), mail: mail }
+  cache.put(key, JSON.stringify(out), 21600)
+  return out
+}
+
+// "Aug 2013 · 13 years" from the registry's RDAP record; "-" when unknown. The registry for each TLD comes from IANA's
+// RDAP list (cached a day). An email on a subdomain (mail.acme.co.uk) tries its parent domain too
+function registered(domain) {
+  const parts = domain.split('.'), base = rdapBase(parts[parts.length - 1])
+  if (!base) return '-'
+  for (let i = 0; i < Math.min(2, parts.length - 1); i++) {
+    try {
+      const res = UrlFetchApp.fetch(base + 'domain/' + parts.slice(i).join('.'), { muteHttpExceptions: true, headers: { accept: 'application/rdap+json' } })
+      if (res.getResponseCode() !== 200) continue
+      const ev = (JSON.parse(res.getContentText()).events || []).filter(e => e.eventAction === 'registration')[0]
+      if (!ev) return '-'
+      const d = new Date(ev.eventDate), months = Math.floor((Date.now() - d) / 2629800000)
+      const age = months >= 12 ? Math.floor(months / 12) + (months >= 24 ? ' years' : ' year') : months + (months === 1 ? ' month, new domain' : ' months, new domain')
+      return Utilities.formatDate(d, 'UTC', 'MMM yyyy') + '  ·  ' + age
+    } catch (err) { /* try the parent, else "-" */ }
+  }
+  return '-'
+}
+
+function rdapBase(tld) {
+  const cache = CacheService.getScriptCache(), key = 'rdap:' + tld, hit = cache.get(key)
+  if (hit !== null) return hit
+  try {
+    const res = UrlFetchApp.fetch('https://data.iana.org/rdap/dns.json', { muteHttpExceptions: true })
+    if (res.getResponseCode() !== 200) return ''
+    const svc = JSON.parse(res.getContentText()).services.filter(s => s[0].indexOf(tld) >= 0)[0], base = svc ? svc[1][0].replace(/\/?$/, '/') : ''
+    cache.put(key, base, 86400)
+    return base
+  } catch (err) {
+    return ''
+  }
+}
+
 // ── Slack: one Block Kit card per new row, to the SLACK_WEBHOOK_URL channel. A failed post never fails the form ──
 const FLOW_NAMES = { payout: 'Payout', payin: 'Payin', both: 'Payin and payout' }
 
 function leadCard(d) {
-  const domain = d.email.split('@')[1]
+  const domain = d.email.split('@')[1], co = company(domain)
   return {
     text: esc('New rate card sign-up: ' + d.name + ', ' + d.company + ' (' + d.email + ')'),
     blocks: [
       { type: 'header', text: { type: 'plain_text', text: 'New rate card sign-up', emoji: true } },
-      withLogo({ type: 'section', text: { type: 'mrkdwn', text: '*' + esc(d.name) + '* from *' + esc(d.company) + '* signed up to see the rates.\n' +
-        contact(d.email, d.phone, 'https://' + domain) } }, domain),
-      { type: 'section', fields: [field('Market in view', esc(d.country))] },
+      withLogo({ type: 'section', text: { type: 'mrkdwn', text: contact(d.name, d.company, d.email, 'https://' + domain, d.phone) } }, domain),
+      { type: 'section', fields: [field('Domain registered', co.since), field('Email hosted by', co.mail), field('Market in view', esc(d.country))] },
       stamp(d.row, 'Rate card', 'Email verified with a one-time code'),
       buttons(d.row, { text: 'Visit ' + domain, url: 'https://' + domain }),
     ],
@@ -219,21 +273,21 @@ function leadCard(d) {
 
 function corridorCard(d) {
   const flag = /^[a-z]{2}$/i.test(d.iso) ? d.iso.toUpperCase().replace(/./g, ch => String.fromCodePoint(127397 + ch.charCodeAt(0))) + ' ' : ''
-  const host = d.website.replace(/^https?:\/\//i, '').replace(/^www\./i, '').split(/[/?#]/)[0]
+  const host = d.website.replace(/^https?:\/\//i, '').replace(/^www\./i, '').split(/[/?#]/)[0], co = company(d.email.split('@')[1])
   const blocks = [
     { type: 'header', text: { type: 'plain_text', text: flag + 'Corridor request: ' + d.country, emoji: true } },
-    withLogo({ type: 'section', text: { type: 'mrkdwn', text: '*' + esc(d.name || d.email) + '* from *' + esc(d.company || host) + '* wants to go live in *' +
-      esc(d.country) + '*.\n' + contact(d.email, d.phone, d.website) } }, host),
-    { type: 'section', fields: [field('Flow', FLOW_NAMES[d.flow]), field('Monthly volume', esc(d.volume))] },
+    withLogo({ type: 'section', text: { type: 'mrkdwn', text: contact(d.name, d.company || host, d.email, d.website, d.phone) } }, host),
+    { type: 'section', fields: [field('Flow', FLOW_NAMES[d.flow]), field('Monthly volume', esc(d.volume)),
+      field('Domain registered', co.since), field('Email hosted by', co.mail)] },
   ]
   if (d.notes) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: ('*Note*\n' + esc(d.notes).split('\n').map(l => '>' + l).join('\n')).slice(0, 2900) } })
   blocks.push(stamp(d.row, 'Requests', 'Signed up on the rate card'), buttons(d.row, { text: 'Visit ' + host, url: d.website }))
   return { text: esc('Corridor request: ' + d.country + ' (' + FLOW_NAMES[d.flow] + ', ' + d.volume + ') from ' + d.email), blocks: blocks }
 }
 
-// Email and website on one line under the summary, the phone on the line after it
-const contact = (email, phone, site) => '<mailto:' + email + '|' + esc(email) + '>  ·  <' + esc(site) + '|' +
-  esc(site.replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/\/$/, '')) + '>' + (phone ? '\n' + esc(phone) : '')
+// One line each: name, company, email, website, phone
+const contact = (name, company, email, site, phone) => ['*' + esc(name || email) + '*', esc(company), '<mailto:' + email + '|' + esc(email) + '>',
+  '<' + esc(site) + '|' + esc(site.replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/\/$/, '')) + '>', esc(phone)].filter(Boolean).join('\n')
 const field = (label, value) => ({ type: 'mrkdwn', text: '*' + label + '*\n' + (value || '-') })
 // The company's favicon beside the summary (dropped again if Slack can't fetch it, see notify)
 const withLogo = (block, domain) => Object.assign(block, { accessory: { type: 'image', alt_text: domain,
