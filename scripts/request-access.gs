@@ -12,8 +12,6 @@
  *        BREVO_API_KEY          Brevo API key (the one atlas uses works)
  *        BREVO_OTP_TEMPLATE_ID  a Brevo transactional template that shows {{ params.email_verification_otp }}
  *        SLACK_WEBHOOK_URL      a Slack Incoming Webhook for the channel that gets the cards (optional)
- *        PDL_API_KEY            a People Data Labs key, free for 100 companies a month at peopledatalabs.com (optional):
- *                               adds headcount, industry, founding year and LinkedIn for companies Wikidata doesn't know
  *   3. Deploy > New deployment > type "Web app". Execute as: Me. Who has access: Anyone. Deploy and authorise (the
  *      script asks for external requests and for triggers: the Slack card is sent by a one-off trigger).
  *   4. Copy the web app URL (ends in /exec) into REQUEST_URL in public/rates/index.html.
@@ -202,48 +200,31 @@ function mxLookup(domain) {
 // False only when DNS answered and the domain takes no mail; a DNS outage lets the visitor through
 const mailHosts = domain => { const h = mxLookup(domain); return h === null || h.length > 0 }
 
-// ── Company profile for the card: what it does and how big it is. Free sources, cached 6 hours, any failure leaves a
-// gap: People Data Labs when PDL_API_KEY is set (headcount for most companies, 100 free a month), Wikidata (well-known
-// companies only), and the description on the company's own website ──
-function company(domain) {
+// ── Company profile for the card: what it does and how big it is, from free sources with no key, cached 6 hours. Any
+// failure leaves a gap. Wikidata knows well-known companies (headcount, industry, founded, HQ, LinkedIn); the
+// description comes from the company's own website first. For the rest, the LinkedIn button searches by name ──
+function company(domain, name) {
   const cache = CacheService.getScriptCache(), key = 'about:' + domain, hit = cache.get(key)
   if (hit) return JSON.parse(hit)
-  const pdl = pdlCompany(domain), wd = wikidata(domain), site = siteDescription(domain)
+  const wd = wikidata(domain), site = siteDescription(domain)
   const out = {
-    size: pdl.size ? pdl.size + ' employees' + (pdl.count ? ' (about ' + groups(pdl.count) + ')' : '') : wd.count ? 'About ' + groups(wd.count) + ' employees' : '',
-    industry: pdl.industry || wd.industry || '',
-    founded: pdl.founded || '',
-    hq: pdl.hq || '',
-    about: site || pdl.summary || wd.description || '',
-    linkedin: pdl.linkedin || '',
+    size: wd.count ? 'About ' + groups(wd.count) + ' employees' : '',
+    industry: wd.industry || '', founded: wd.founded || '', hq: wd.hq || '',
+    about: site || wd.description || '',
+    linkedin: wd.linkedin ? 'https://www.linkedin.com/company/' + encodeURIComponent(wd.linkedin) + '/' :
+      'https://www.linkedin.com/search/results/companies/?keywords=' + encodeURIComponent(name || domain),
   }
   cache.put(key, JSON.stringify(out), 21600)
   return out
 }
 
-// People Data Labs company enrichment by website: { size: '51-200', count, industry, founded, hq, summary, linkedin }
-function pdlCompany(domain) {
-  const apiKey = PropertiesService.getScriptProperties().getProperty('PDL_API_KEY')
-  if (!apiKey) return {}
-  try {
-    const res = UrlFetchApp.fetch('https://api.peopledatalabs.com/v5/company/enrich?website=' + encodeURIComponent(domain), { muteHttpExceptions: true, headers: { 'X-Api-Key': apiKey } })
-    if (res.getResponseCode() !== 200) return {}                          // 404: no match, and no credit used
-    const c = JSON.parse(res.getContentText())
-    const cap = s => s ? String(s).charAt(0).toUpperCase() + String(s).slice(1) : ''
-    return { size: c.size || '', count: c.employee_count || 0, industry: cap(c.industry), founded: c.founded ? String(c.founded) : '',
-      hq: c.location && c.location.name ? String(c.location.name).replace(/\b\w/g, ch => ch.toUpperCase()) : '',
-      summary: cap(String(c.summary || c.headline || '').replace(/\s+/g, ' ').trim()), linkedin: c.linkedin_url ? 'https://' + String(c.linkedin_url).replace(/^https?:\/\//, '') : '' }
-  } catch (err) {
-    return {}
-  }
-}
-
-// Wikidata's entry whose official website is this domain: { count (latest headcount), industry, description }
+// Wikidata's entry whose official website is this domain: { count (latest headcount), industry, founded, hq, linkedin, description }
 function wikidata(domain) {
   const sites = ['https://', 'https://www.', 'http://', 'http://www.'].map(p => '<' + p + domain + '> <' + p + domain + '/>').join(' ')
-  const query = 'SELECT ?description ?employees ?industryLabel WHERE { VALUES ?site { ' + sites + ' } ?item wdt:P856 ?site . ' +
-    'OPTIONAL { ?item schema:description ?description FILTER(LANG(?description) = "en") } ' +
+  const query = 'SELECT ?description ?employees ?industryLabel ?inception ?hqLabel ?linkedin WHERE { VALUES ?site { ' + sites + ' } ' +
+    '?item wdt:P856 ?site . OPTIONAL { ?item schema:description ?description FILTER(LANG(?description) = "en") } ' +
     'OPTIONAL { ?item p:P1128 ?st . ?st ps:P1128 ?employees . OPTIONAL { ?st pq:P585 ?at } } OPTIONAL { ?item wdt:P452 ?industry } ' +
+    'OPTIONAL { ?item wdt:P571 ?inception } OPTIONAL { ?item wdt:P159 ?hq } OPTIONAL { ?item wdt:P4264 ?linkedin } ' +
     'SERVICE wikibase:label { bd:serviceParam wikibase:language "en" } } ORDER BY DESC(BOUND(?employees)) DESC(?at) DESC(BOUND(?industryLabel)) LIMIT 1'
   try {
     const res = UrlFetchApp.fetch('https://query.wikidata.org/sparql?format=json&query=' + encodeURIComponent(query), { muteHttpExceptions: true,
@@ -251,7 +232,8 @@ function wikidata(domain) {
     if (res.getResponseCode() !== 200) return {}
     const b = JSON.parse(res.getContentText()).results.bindings[0] || {}, v = k => b[k] ? b[k].value : ''
     const cap = s => s.charAt(0).toUpperCase() + s.slice(1)
-    return { count: Number(v('employees')) || 0, industry: cap(v('industryLabel')), description: cap(v('description')) }
+    return { count: Number(v('employees')) || 0, industry: cap(v('industryLabel')), founded: v('inception').slice(0, 4).replace(/^-.*/, ''),
+      hq: /^Q\d+$/.test(v('hqLabel')) ? '' : v('hqLabel'), linkedin: v('linkedin'), description: cap(v('description')) }
   } catch (err) {
     return {}
   }
@@ -325,7 +307,7 @@ function sendCards() {
 const FLOW_NAMES = { payout: 'Payout', payin: 'Payin', both: 'Payin and payout' }
 
 function leadCard(d) {
-  const domain = d.email.split('@')[1], co = company(domain)
+  const domain = d.email.split('@')[1], co = company(domain, d.company)
   return {
     text: esc('New rate card sign-up: ' + d.name + ', ' + d.company + ' (' + d.email + ')'),
     blocks: [
@@ -340,7 +322,7 @@ function leadCard(d) {
 
 function corridorCard(d) {
   const flag = /^[a-z]{2}$/i.test(d.iso) ? d.iso.toUpperCase().replace(/./g, ch => String.fromCodePoint(127397 + ch.charCodeAt(0))) + ' ' : ''
-  const host = d.website.replace(/^https?:\/\//i, '').replace(/^www\./i, '').split(/[/?#]/)[0], co = company(host)
+  const host = d.website.replace(/^https?:\/\//i, '').replace(/^www\./i, '').split(/[/?#]/)[0], co = company(host, d.company)
   const blocks = [
     { type: 'header', text: { type: 'plain_text', text: flag + 'Corridor request: ' + d.country, emoji: true } },
     withLogo({ type: 'section', text: { type: 'mrkdwn', text: contact(d.name, d.company || host, d.email, d.website, d.phone) } }, host),
