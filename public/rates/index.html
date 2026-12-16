@@ -187,6 +187,12 @@ html { overflow-x: clip; }   /* the page never scrolls sideways, embedded or not
 #lead .req__note { margin: 0; }
 .req__step { display: grid; gap: 20px; animation: req-rise 200ms var(--ease-out) both; }
 .req__step[hidden], .req__who[hidden], .req__field[hidden] { display: none; }
+/* Code step: one wide field for the six digits, the resend link under it */
+.req .req__code { height: 48px; padding: 0 0 0 .5em; font-family: var(--mono); font-size: 22px; letter-spacing: .5em; text-align: center; font-variant-numeric: tabular-nums; }
+.req .req__code::placeholder { color: var(--gray-300); }
+.req__resend { display: flex; align-items: center; gap: 8px; margin-top: -12px; font-size: 13px; color: var(--gray-500); }
+.req__resend .req__who-edit:disabled { color: var(--gray-400); cursor: default; background: none; }
+.req .input[readonly] { background: var(--surface-2); color: var(--gray-700); }
 .req__who { display: flex; align-items: center; gap: 10px; padding: 10px 8px 10px 12px; border-radius: 12px; background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--hair); }
 .req__who-ico { flex: none; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 8px; background: var(--surface); box-shadow: var(--shadow-border); color: var(--gray-500); }
 .req__who-text { display: grid; min-width: 0; }
@@ -314,7 +320,7 @@ html { overflow-x: clip; }   /* the page never scrolls sideways, embedded or not
       <hr class="req__sep">
       <div class="req__row">
         <label class="req__field"><span>Company website</span><input class="input" name="website" inputmode="url" autocomplete="url" autocapitalize="off" spellcheck="false" maxlength="300" placeholder="acme.com" required></label>
-        <label class="req__field"><span>Work email</span><input class="input" name="email" type="email" autocomplete="email" maxlength="200" placeholder="asha@acme.com" required></label>
+        <label class="req__field"><span>Work email <em id="reqEmailTag" hidden>Verified</em></span><input class="input" name="email" type="email" autocomplete="email" maxlength="200" placeholder="asha@acme.com" required></label>
       </div>
       <div class="req__site" id="reqSite" hidden aria-live="polite">
         <span class="req__site-ico"><img alt="" id="siteIcon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.7 2.5 15.3 0 18M12 3c-2.5 2.7-2.5 15.3 0 18"/></svg></span>
@@ -373,6 +379,10 @@ html { overflow-x: clip; }   /* the page never scrolls sideways, embedded or not
           </div>
         </div>
       </div>
+      <div class="req__step" id="leadCode" hidden>
+        <label class="req__field"><span>Verification code</span><input class="input req__code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]*" placeholder="000000" aria-describedby="leadResendText" required></label>
+        <div class="req__resend"><span id="leadResendText" aria-live="polite"></span><button type="button" class="req__who-edit" id="leadResend">Resend code</button></div>
+      </div>
       <input class="req__hp" name="fax" tabindex="-1" autocomplete="off" aria-hidden="true">
       <p class="req__error" id="leadError" role="alert" hidden></p>
     </div>
@@ -426,12 +436,15 @@ const FLOWS = { payout: 'Payout', payin: 'Payin', both: 'Payin and payout' }
 const showError = msg => { $('reqError').textContent = msg; $('reqError').hidden = !msg; $('reqNote').hidden = !!msg }
 form.addEventListener('input', e => e.target.closest('[aria-invalid]')?.removeAttribute('aria-invalid'))
 let reqAt = 0   // when the form opened: a bot sends it within a second or two
+// The email that passed the rate card form; the script takes corridor requests only from those
+const leadEmail = () => { try { const v = localStorage.getItem(LEAD_KEY) || ''; return v.includes('@') ? v : '' } catch { return '' } }
 const openRequest = c => {
   reqAt = Date.now()
   if (sheet.classList.contains('is-open')) close()
   country = c
   form.querySelectorAll('[data-country]').forEach(e => { e.textContent = c.name })
   $('reqFlag').innerHTML = c.iso ? `<img class="flag" src="${Z.flagUrl({ flag: c.iso })}" alt="">` : GLOBE
+  const mine = leadEmail(); form.elements.email.defaultValue = mine; form.elements.email.readOnly = !!mine; $('reqEmailTag').hidden = !mine
   form.reset(); form.hidden = false; $('reqDone').hidden = true; $('reqMore').open = false; showError('')
   siteBox.hidden = true; siteBox.classList.remove('has-icon'); site.host = ''; site.icon = ''; $('siteIcon').removeAttribute('src')
   form.querySelectorAll('[aria-invalid]').forEach(f => f.removeAttribute('aria-invalid'))
@@ -520,14 +533,14 @@ form.addEventListener('submit', async e => {
   const btn = $('reqSubmit'); btn.setAttribute('aria-busy', 'true'); showError('')
   try {
     const url = siteUrl(f.website.value)
-    await send({ country: country.name, flow: f.flow.value, volume: f.volume.value, website: url.href, email: f.email.value.trim(), notes: f.notes.value.trim(), fax: f.fax.value, elapsed: Date.now() - reqAt })
+    await send({ country: country.name, iso: country.iso ?? '', flow: f.flow.value, volume: f.volume.value, website: url.href, email: f.email.value.trim(), notes: f.notes.value.trim(), fax: f.fax.value, elapsed: Date.now() - reqAt })
     $('reqDoneText').textContent = `Thanks. We'll reply to ${f.email.value.trim()} about ${FLOWS[f.flow.value].toLowerCase()} in ${country.name}.`
     const row = (k, v) => `<div><dt>${k}</dt><dd>${v}</dd></div>`
     $('reqSum').innerHTML = row('Country', $('reqFlag').querySelector('img')?.outerHTML ?? '') + row('Company', site.icon ? `<img class="flag" style="width:16px;height:16px;border-radius:4px" src="${site.icon}" alt="">` : '') + row('Need', FLOWS[f.flow.value]) + row('Monthly volume', f.volume.value)
     const dds = $('reqSum').querySelectorAll('dd'); dds[0].append(country.name); dds[1].append(site.host || url.hostname)   // text nodes: never markup
     form.hidden = true; $('reqDone').hidden = false; $('reqOk').focus()
   } catch (err) {
-    showError("Couldn't send. Check your connection and try again.")
+    showError(err.message === 'unknown_email' ? 'Use the work email you gave to see the rates.' : "Couldn't send. Check your connection and try again.")
   } finally { btn.removeAttribute('aria-busy') }
 })
 
@@ -544,20 +557,23 @@ const open = () => {
   $('leadFlag').innerHTML = GLOBE
   leadAt = Date.now(); lead.showModal(); setStep(leadStep)
 }
-// Two steps: the email, then (for an email the sheet doesn't have) name, company and phone
+// Three steps: the email, then (for an email the sheet doesn't have) name, company and phone, then the code we email
 let leadStep = 'email'
+const STEPS = {
+  email: ["Explore Zapyd's rates", "Enter your work email to see the countries Zapyd supports, with today's rate, fees and price history for each.", 'Continue'],
+  more: ['Tell us about you', "First time here. Add your name, company and phone, and we'll email you a code to confirm it's you.", 'Email me a code'],
+  code: ['Check your email', 'Enter the 6-digit code we sent you. It expires in 10 minutes.', 'Verify and see rates'],
+}
 const setStep = step => {
   leadStep = step
-  const more = step === 'more', f = leadForm.elements
-  $('leadEmailField').hidden = more; $('leadWho').hidden = !more; $('leadMore').hidden = !more
+  const f = leadForm.elements, [title, lede, cta] = STEPS[step]
+  $('leadEmailField').hidden = step !== 'email'; $('leadWho').hidden = step === 'email'
+  $('leadMore').hidden = step !== 'more'; $('leadCode').hidden = step !== 'code'
   $('leadWhoEmail').textContent = f.email.value.trim()
-  $('leadTitle').textContent = more ? 'Tell us about you' : "Explore Zapyd's rates"
-  $('leadLede').textContent = more ? 'First time here. Add your name, company and phone to see the rates.'
-    : "Enter your work email to see the countries Zapyd supports, with today's rate, fees and price history for each."
-  $('leadSubmitText').textContent = more ? 'See rates' : 'Continue'
-  leadError(''); (more ? f.name : f.email).focus()
+  $('leadTitle').textContent = title; $('leadLede').textContent = lede; $('leadSubmitText').textContent = cta
+  leadError(''); ({ email: f.email, more: f.name, code: f.code })[step].focus()
 }
-$('leadChange').addEventListener('click', () => setStep('email'))
+$('leadChange').addEventListener('click', () => { resetCode(); setStep('email') })
 // True when the sheet already has this email. Any failure (no sheet, an older script) or a reply slower than 5 s asks
 // for the details instead. Apps Script is slow to start cold (several seconds), so the lookup runs as soon as the typed
 // email passes its checks, and the page wakes the script while the form is open: Continue usually finds the answer ready
@@ -577,7 +593,8 @@ leadForm.elements.email.addEventListener('input', () => {
 })
 // An invalid email reads nothing and stores nothing, but starts the script
 if (!Z.unlocked && REQUEST_URL) send({ kind: 'lookup', email: '' }).catch(() => {})
-const unlock = () => { try { localStorage.setItem(LEAD_KEY, '1') } catch {} Z.unlocked = true; closeDialog(lead); reveal() }
+// The browser keeps the email (older visits kept '1'): the corridor form sends it as the requester
+const unlock = () => { try { localStorage.setItem(LEAD_KEY, leadForm.elements.email.value.trim().toLowerCase()) } catch {} Z.unlocked = true; closeDialog(lead); reveal() }
 // ── Phone country code: every region libphonenumber dials (phone.js, scripts/gen-phone.py), names from the browser (Intl) ──
 const regionName = new Intl.DisplayNames(['en'], { type: 'region' })
 const CC = Object.entries(PHONE).map(([iso, [dial]]) => ({ iso, dial, name: regionName.of(iso.toUpperCase()) }))
@@ -650,10 +667,59 @@ phoneIn.addEventListener('input', () => {
 })
 setCC(cc)
 lead.addEventListener('cancel', e => e.preventDefault())   // the form comes first: no Esc, no backdrop close
+// ── Email code: sent when the details pass, checked by the script when the details are stored ──
+const LEAD_ERRORS = {
+  wrong_code: "That code isn't right. Check the email we sent and try again.",
+  expired_code: 'That code has expired. Send a new one.',
+  too_many_tries: 'Too many tries. Send a new code.',
+  too_many_codes: 'Too many codes for this email. Try again in an hour.',
+  code_unavailable: "We couldn't send the code just now. Try again in a minute.",
+}
+let resendAt = 0, resendTimer = 0
+const tickResend = () => {
+  const left = Math.ceil((resendAt - Date.now()) / 1000)
+  $('leadResend').disabled = left > 0
+  $('leadResendText').textContent = left > 0 ? `You can send a new code in ${left}s.` : "Didn't get it? Check spam, or"
+  if (left <= 0) clearInterval(resendTimer)
+}
+// True when the script already knows the email (then no code is sent)
+const sendCode = async () => {
+  const f = leadForm.elements
+  const out = await send({ kind: 'otp', email: f.email.value.trim(), fax: f.fax.value, elapsed: Date.now() - leadAt })
+  if (out.known) return true
+  resendAt = Date.now() + (out.wait ?? 60) * 1000; clearInterval(resendTimer); resendTimer = setInterval(tickResend, 1000); tickResend()
+  return false
+}
+const resetCode = () => { leadForm.elements.code.value = ''; clearInterval(resendTimer) }
+$('leadResend').addEventListener('click', async () => {
+  const btn = $('leadResend'); btn.disabled = true; leadError(''); resetCode()
+  try { if (await sendCode()) return unlock(); $('leadResendText').textContent = 'We sent a new code.'; leadForm.elements.code.focus() }
+  catch (err) { leadError(LEAD_ERRORS[err.message] ?? "Couldn't send the code. Check your connection and try again."); btn.disabled = false }
+})
+// Six digits typed or pasted (spaces and dashes dropped) send the form
+leadForm.elements.code.addEventListener('input', e => {
+  const el = e.target, v = el.value.replace(/\D/g, '').slice(0, 6); if (v !== el.value) el.value = v
+  if (v.length === 6 && !$('leadSubmit').hasAttribute('aria-busy')) leadForm.requestSubmit()
+})
 leadForm.addEventListener('submit', async e => {
   e.preventDefault()
   const f = leadForm.elements, missing = [], problems = []
   const btn = $('leadSubmit')
+  if (btn.hasAttribute('aria-busy')) return
+  if (leadStep === 'code') {
+    const code = f.code.value.trim(), msg = /^\d{6}$/.test(code) ? '' : 'Enter the 6-digit code from the email.'
+    f.code.setAttribute('aria-invalid', !!msg)
+    if (msg) { leadError(msg); f.code.focus(); return }
+    btn.setAttribute('aria-busy', 'true'); leadError('')
+    try {
+      await send({ kind: 'rates', name: f.name.value.trim(), company: f.company.value.trim(), email: f.email.value.trim(), phone: `+${cc.dial} ${f.phone.value.trim()}`, country: Z.cur().name, code, fax: f.fax.value, elapsed: Date.now() - leadAt })
+      clearInterval(resendTimer); unlock()
+    } catch (err) {
+      f.code.setAttribute('aria-invalid', 'true'); f.code.select()
+      leadError(LEAD_ERRORS[err.message] ?? "Couldn't check the code. Check your connection and try again.")
+    } finally { btn.removeAttribute('aria-busy') }
+    return
+  }
   if (leadStep === 'email') {
     const empty = !f.email.value.trim(), msg = empty ? 'Enter your work email.' : emailProblem(f.email.value)
     f.email.setAttribute('aria-invalid', !!msg)
@@ -676,10 +742,10 @@ leadForm.addEventListener('submit', async e => {
   }
   btn.setAttribute('aria-busy', 'true'); leadError('')
   try {
-    await send({ kind: 'rates', name: f.name.value.trim(), company: f.company.value.trim(), email: f.email.value.trim(), phone: `+${cc.dial} ${f.phone.value.trim()}`, country: Z.cur().name, fax: f.fax.value, elapsed: Date.now() - leadAt })
-    unlock()
+    if (await sendCode()) return unlock()   // on the sheet already (from another browser): no code needed
+    setStep('code')
   } catch (err) {
-    leadError("Couldn't send. Check your connection and try again.")
+    leadError(LEAD_ERRORS[err.message] ?? "Couldn't send the code. Check your connection and try again.")
   } finally { btn.removeAttribute('aria-busy') }
 })
 

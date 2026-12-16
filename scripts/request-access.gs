@@ -1,18 +1,25 @@
 /**
  * Endpoint for the rates page: appends each request-access form to the "Requests" tab and each rate card
  * form (kind "rates": name, company, email, phone) to the "Rate card" tab of the same Google Sheet. The rate card
- * form asks for the email first (kind "lookup"): an email already on the "Rate card" tab sees the rates at once.
+ * form asks for the email first (kind "lookup"): an email already on the "Rate card" tab sees the rates at once. A new
+ * email gets a 6-digit code by email (kind "otp", sent through Brevo like atlas's sign-in code), and its row is stored
+ * only when the "rates" post carries that code. A corridor request is taken only from an email on the "Rate card" tab.
+ * Each new row posts a card to Slack.
  *
- * Setup (about 5 minutes):
+ * Setup (about 10 minutes):
  *   1. Create a Google Sheet. Open Extensions > Apps Script, delete the sample code and paste this file.
- *   2. Deploy > New deployment > type "Web app". Execute as: Me. Who has access: Anyone. Deploy and authorise.
- *   3. Copy the web app URL (ends in /exec) into REQUEST_URL in public/rates/index.html.
+ *   2. Project Settings > Script Properties:
+ *        BREVO_API_KEY          Brevo API key (the one atlas uses works)
+ *        BREVO_OTP_TEMPLATE_ID  a Brevo transactional template that shows {{ params.email_verification_otp }}
+ *        SLACK_WEBHOOK_URL      a Slack Incoming Webhook for the channel that gets the cards (optional)
+ *   3. Deploy > New deployment > type "Web app". Execute as: Me. Who has access: Anyone. Deploy and authorise.
+ *   4. Copy the web app URL (ends in /exec) into REQUEST_URL in public/rates/index.html.
  *   After editing this script, use Deploy > Manage deployments > Edit > New version, or the URL keeps serving
- *   the old code.
+ *   the old code. Deploy the script before the page: the page asks for a code the old script never sends.
  *
  * The page posts JSON as text/plain (a simple request, so no CORS preflight) and expects { ok: true }. Spam: a hidden
- * honeypot field, a time trap (`elapsed` under 2.5 s), the page's work email and phone checks, and one row per
- * person (and country) every 10 minutes.
+ * honeypot field, a time trap (`elapsed` under 2.5 s), the page's work email and phone checks, the emailed code, and
+ * one row per person (and country) every 10 minutes.
  */
 const SHEET_NAME = 'Requests'
 const HEADERS = ['Received', 'Country', 'Flow', 'Monthly volume', 'Website', 'Email', 'Notes']
@@ -20,6 +27,12 @@ const RATES_SHEET = 'Rate card'
 const RATES_HEADERS = ['Received', 'Name', 'Company', 'Email', 'Phone', 'Country']
 const FLOWS = ['payout', 'payin', 'both']
 const VOLUMES = ['Under $100K', '$100K to $1M', '$1M to $10M', 'Over $10M']
+
+const OTP_TTL = 600          // a code lasts 10 minutes
+const OTP_TRIES = 5          // wrong codes before it must be sent again
+const OTP_COOLDOWN = 60      // seconds between two codes to one email
+const OTP_PER_HOUR = 5       // codes to one email in an hour
+const OTP_ALL_PER_HOUR = 200 // codes to everyone in an hour: caps a flood on the Brevo quota
 
 function doPost(e) {
   let data
@@ -34,35 +47,104 @@ function doPost(e) {
   if (problem) return reply({ ok: false, error: problem })
 
   // Answers only yes or no: nothing stored for the email is sent back
-  if (data.kind === 'lookup') return reply({ ok: true, known: known(email) })
+  if (data.kind === 'lookup') return reply({ ok: true, known: !!knownRow(email) })
+
+  if (data.kind === 'otp') {
+    if (knownRow(email)) return reply({ ok: true, known: true })   // already on the sheet: no code needed
+    return reply(sendCode(email))
+  }
 
   if (data.kind === 'rates') {
     const phone = clean(data.phone, 30)
     if (!clean(data.name, 120) || !clean(data.company, 120)) return reply({ ok: false, error: 'missing_fields' })
     if (phoneProblem(phone)) return reply({ ok: false, error: 'invalid_phone' })
-    if (seen('rates:' + email)) return reply({ ok: true })   // the same person again within 10 minutes: one row
-    append(RATES_SHEET, RATES_HEADERS, [
-      new Date(), cell(data.name, 120), cell(data.company, 120), cell(email, 200), cell(phone, 30), cell(data.country, 80),
-    ])
+    if (knownRow(email)) return reply({ ok: true })                 // signed up already (another tab): one row
+    const bad = checkCode(email, clean(data.code, 12))
+    if (bad) return reply({ ok: false, error: bad })
+    if (seen('rates:' + email)) return reply({ ok: true })          // the same person again within 10 minutes: one row
+    const row = [new Date(), cell(data.name, 120), cell(data.company, 120), cell(email, 200), cell(phone, 30), cell(data.country, 80)]
+    const at = append(RATES_SHEET, RATES_HEADERS, row)
+    notify(leadCard({ name: clean(data.name, 120), company: clean(data.company, 120), email: email, phone: phone, country: clean(data.country, 80), row: at }))
     return reply({ ok: true })
   }
 
   const website = siteUrl(data.website)
   if (!clean(data.country, 80) || !website) return reply({ ok: false, error: 'missing_fields' })
   if (FLOWS.indexOf(data.flow) < 0 || VOLUMES.indexOf(data.volume) < 0) return reply({ ok: false, error: 'invalid_choice' })
+  const who = knownRow(email)
+  if (!who) return reply({ ok: false, error: 'unknown_email' })     // only someone who passed the rate card form
 
   if (seen('request:' + email + ':' + clean(data.country, 80))) return reply({ ok: true })
-  append(SHEET_NAME, HEADERS, [
+  const at = append(SHEET_NAME, HEADERS, [
     new Date(), cell(data.country, 80), data.flow, data.volume, website, cell(email, 200), cell(data.notes, 1000),
   ])
+  notify(corridorCard({ country: clean(data.country, 80), iso: clean(data.iso, 2), flow: data.flow, volume: data.volume, website: website,
+    email: email, notes: clean(data.notes, 1000), name: String(who[1]), company: String(who[2]), phone: String(who[4]).replace(/^'/, ''), row: at }))
   return reply({ ok: true })
 }
 
-// True when the "Rate card" tab already has a row with this email (column D)
-function known(email) {
+// ── One-time code: 6 digits, stored only as a hash in the script cache, emailed through Brevo ──
+function sendCode(email) {
+  const cache = CacheService.getScriptCache(), key = 'otp:' + hash(email)
+  const last = JSON.parse(cache.get(key) || 'null')
+  if (last && Date.now() - last.t < OTP_COOLDOWN * 1000) return { ok: true, sent: true, wait: Math.ceil(OTP_COOLDOWN - (Date.now() - last.t) / 1000) }
+  if (count('otp-sends:' + hash(email), 3600) > OTP_PER_HOUR || count('otp-sends:all', 3600) > OTP_ALL_PER_HOUR) return { ok: false, error: 'too_many_codes' }
+
+  // A UUID comes from a secure random source; Math.random does not
+  const code = String(parseInt(Utilities.getUuid().replace(/-/g, '').slice(0, 12), 16) % 1000000).padStart(6, '0')
+  const props = PropertiesService.getScriptProperties()
+  const apiKey = props.getProperty('BREVO_API_KEY'), template = Number(props.getProperty('BREVO_OTP_TEMPLATE_ID'))
+  if (!apiKey || !template) { console.error('BREVO_API_KEY or BREVO_OTP_TEMPLATE_ID is not set'); return { ok: false, error: 'code_unavailable' } }
+  const res = UrlFetchApp.fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+    headers: { 'api-key': apiKey, accept: 'application/json' },
+    payload: JSON.stringify({ to: [{ email: email }], templateId: template, params: { email_verification_otp: code } }),
+  })
+  if (res.getResponseCode() >= 300) { console.error('Brevo ' + res.getResponseCode() + ': ' + res.getContentText().slice(0, 300)); return { ok: false, error: 'code_unavailable' } }
+  cache.put(key, JSON.stringify({ h: hash(email + ':' + code), n: 0, t: Date.now() }), OTP_TTL)
+  return { ok: true, sent: true, wait: OTP_COOLDOWN }
+}
+
+// '' when the code is right (and then it can't be used again), else the reason
+function checkCode(email, code) {
+  const cache = CacheService.getScriptCache(), key = 'otp:' + hash(email)
+  const lock = LockService.getScriptLock()
+  lock.waitLock(10000)                       // two posts at once can't both spend the last try
+  try {
+    const rec = JSON.parse(cache.get(key) || 'null')
+    if (!rec) return 'expired_code'
+    if (rec.n >= OTP_TRIES) return 'too_many_tries'
+    if (!/^\d{6}$/.test(code) || hash(email + ':' + code) !== rec.h) {
+      rec.n += 1
+      cache.put(key, JSON.stringify(rec), Math.max(1, OTP_TTL - Math.floor((Date.now() - rec.t) / 1000)))
+      return rec.n >= OTP_TRIES ? 'too_many_tries' : 'wrong_code'
+    }
+    cache.remove(key)
+    return ''
+  } finally {
+    lock.releaseLock()
+  }
+}
+
+// Adds one to a counter that lives `ttl` seconds from its first use, and returns the new value
+function count(key, ttl) {
+  const cache = CacheService.getScriptCache(), raw = JSON.parse(cache.get(key) || 'null') || { n: 0, t: Date.now() }
+  raw.n += 1
+  cache.put(key, JSON.stringify(raw), Math.max(1, ttl - Math.floor((Date.now() - raw.t) / 1000)))
+  return raw.n
+}
+
+function hash(s) {
+  return Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s, Utilities.Charset.UTF_8))
+}
+
+// The "Rate card" row (as an array) whose email (column D) is this one, or null
+function knownRow(email) {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(RATES_SHEET)
-  if (!sheet || sheet.getLastRow() < 2) return false
-  return sheet.getRange(2, 4, sheet.getLastRow() - 1, 1).getValues().some(r => String(r[0]).trim().toLowerCase() === email)
+  if (!sheet || sheet.getLastRow() < 2) return null
+  const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, RATES_HEADERS.length).getValues()
+  for (let i = rows.length - 1; i >= 0; i--) if (String(rows[i][3]).trim().toLowerCase() === email) return rows[i]
+  return null
 }
 
 function append(name, headers, row) {
@@ -73,8 +155,74 @@ function append(name, headers, row) {
     const sheet = book.getSheetByName(name) || book.insertSheet(name)
     if (sheet.getLastRow() === 0) { sheet.appendRow(headers); sheet.setFrozenRows(1) }
     sheet.appendRow(row)
+    return { sheet: sheet, row: sheet.getLastRow() }
   } finally {
     lock.releaseLock()
+  }
+}
+
+// ── Slack: one Block Kit card per new row, to the SLACK_WEBHOOK_URL channel. A failed post never fails the form ──
+const FLOW_NAMES = { payout: 'Payout', payin: 'Payin', both: 'Payin and payout' }
+
+function leadCard(d) {
+  const domain = d.email.split('@')[1]
+  return {
+    text: 'New rate card sign-up: ' + d.name + ', ' + d.company + ' (' + d.email + ')',
+    blocks: [
+      { type: 'header', text: { type: 'plain_text', text: 'New rate card sign-up', emoji: true } },
+      withLogo({ type: 'section', text: { type: 'mrkdwn', text: '*' + esc(d.name) + '* from *' + esc(d.company) + '* signed up to see the rates.\n' +
+        contact(d.email, d.phone, 'https://' + domain) } }, domain),
+      { type: 'section', fields: [field('Market in view', esc(d.country))] },
+      stamp(d.row, 'Rate card', 'Email verified with a one-time code'),
+      buttons(d.row, { text: 'Visit ' + domain, url: 'https://' + domain }),
+    ],
+  }
+}
+
+function corridorCard(d) {
+  const flag = /^[a-z]{2}$/i.test(d.iso) ? d.iso.toUpperCase().replace(/./g, ch => String.fromCodePoint(127397 + ch.charCodeAt(0))) + ' ' : ''
+  const host = d.website.replace(/^https?:\/\//i, '').replace(/^www\./i, '').split(/[/?#]/)[0]
+  const blocks = [
+    { type: 'header', text: { type: 'plain_text', text: flag + 'Corridor request: ' + d.country, emoji: true } },
+    withLogo({ type: 'section', text: { type: 'mrkdwn', text: '*' + esc(d.name || d.email) + '* from *' + esc(d.company || host) + '* wants to go live in *' +
+      esc(d.country) + '*.\n' + contact(d.email, d.phone, d.website) } }, host),
+    { type: 'section', fields: [field('Flow', FLOW_NAMES[d.flow]), field('Monthly volume', esc(d.volume))] },
+  ]
+  if (d.notes) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: '*Note*\n' + esc(d.notes).split('\n').map(l => '>' + l).join('\n') } })
+  blocks.push(stamp(d.row, 'Requests', 'Signed up with a verified email'), buttons(d.row, { text: 'Visit ' + host, url: d.website }))
+  return { text: 'Corridor request: ' + d.country + ' (' + FLOW_NAMES[d.flow] + ', ' + d.volume + ') from ' + d.email, blocks: blocks }
+}
+
+// Email, phone and website on one line under the summary
+const contact = (email, phone, site) => ['<mailto:' + email + '|' + esc(email) + '>', esc(phone),
+  '<' + site + '|' + esc(site.replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/\/$/, '')) + '>'].filter(Boolean).join('  ·  ')
+const field = (label, value) => ({ type: 'mrkdwn', text: '*' + label + '*\n' + (value || '-') })
+// The company's favicon beside the summary (dropped again if Slack can't fetch it, see notify)
+const withLogo = (block, domain) => Object.assign(block, { accessory: { type: 'image', alt_text: domain,
+  image_url: 'https://www.google.com/s2/favicons?domain=' + encodeURIComponent(domain) + '&sz=128' } })
+const stamp = (at, tab, note) => ({ type: 'context', elements: [{ type: 'mrkdwn',
+  text: note + '  ·  ' + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'd MMM yyyy, HH:mm z') + '  ·  ' + tab + ' tab, row ' + at.row }] })
+const buttons = (at, site) => ({ type: 'actions', elements: [
+  { type: 'button', style: 'primary', text: { type: 'plain_text', text: 'Open in sheet' },
+    url: at.sheet.getParent().getUrl() + '#gid=' + at.sheet.getSheetId() + '&range=A' + at.row },
+  { type: 'button', text: { type: 'plain_text', text: site.text.slice(0, 75) }, url: site.url },
+] })
+// Slack mrkdwn: escape the three control characters, so visitor text can't add links or @channel
+const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
+function notify(card) {
+  const url = PropertiesService.getScriptProperties().getProperty('SLACK_WEBHOOK_URL')
+  if (!url) return
+  const post = body => UrlFetchApp.fetch(url, { method: 'post', contentType: 'application/json', muteHttpExceptions: true, payload: JSON.stringify(body) })
+  try {
+    let res = post(card)
+    if (res.getResponseCode() >= 300) {        // most often an image Slack couldn't fetch: send it again without the logo
+      card.blocks.forEach(b => { delete b.accessory })
+      res = post(card)
+    }
+    if (res.getResponseCode() >= 300) console.error('Slack ' + res.getResponseCode() + ': ' + res.getContentText().slice(0, 300))
+  } catch (err) {
+    console.error('Slack: ' + err)
   }
 }
 
