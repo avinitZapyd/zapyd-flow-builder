@@ -32,7 +32,9 @@ const OTP_COOLDOWN = 60        // seconds between two codes to one email
 const CODES_PER_EMAIL = 5      // an hour
 const CODES_PER_IP = 10        // an hour
 const CODES_PER_HOUR = 300     // for everyone: caps a flood on the Brevo quota
-const LOOKUPS_PER_IP = 40      // every 10 minutes: slows anyone guessing which emails are on the sheet
+const POSTS_PER_IP = 40        // every 10 minutes, any kind: slows anyone guessing which emails are on the sheet
+const REQUESTS_PER_HOUR = 10   // corridor requests, per IP and per email
+const ROWS_FOR = 60_000        // ms an instance reuses the "Rate card" rows: the Sheets API allows 60 reads a minute
 
 type Data = Record<string, unknown>
 const env = (k: string) => process.env[k] ?? ''
@@ -41,6 +43,7 @@ const reply = (body: object, status = 200) => Response.json(body, { status })
 const hash = (s: string) => createHash('sha256').update(s).digest('base64url')
 const fetchFor = (ms: number) => (url: string, init: RequestInit = {}) => fetch(url, { ...init, signal: AbortSignal.timeout(ms) })
 const get = fetchFor(5000)
+const TOO_MANY = { ok: false, error: 'too_many_requests' }
 // Runs work after the reply: Vercel keeps the function alive for a promise passed to its request context's waitUntil
 // (what @vercel/functions does). Without that context, wait for it, so a Slack card is never lost
 const later = async (work: Promise<void>) => {
@@ -50,6 +53,9 @@ const later = async (work: Promise<void>) => {
 }
 
 export async function POST(request: Request): Promise<Response> {
+  // Only the Rates page posts here: a form on another site can't use a visitor's browser to send codes
+  const origin = request.headers.get('origin')
+  if (request.headers.get('sec-fetch-site') === 'cross-site' || (origin && !sameSite(origin, request.url))) return reply({ ok: false, error: 'forbidden' }, 403)
   let data: Data
   try {
     const text = await request.text()
@@ -66,6 +72,15 @@ export async function POST(request: Request): Promise<Response> {
   }
 }
 
+const sameSite = (origin: string, url: string) => {
+  try {
+    const from = new URL(origin)
+    return from.host === new URL(url).host || from.hostname === 'localhost' || from.hostname === '127.0.0.1'
+  } catch {
+    return false
+  }
+}
+
 async function handle(data: Data, ip: string): Promise<object> {
   // Bots fill the hidden "fax" field or send the form within a couple of seconds of opening it: pretend success and
   // store nothing. The lookup has no time trap: an autofilled email is sent at once
@@ -74,11 +89,11 @@ async function handle(data: Data, ip: string): Promise<object> {
   const email = str(data.email, 200).toLowerCase(), domain = email.split('@')[1]
   const problem = emailProblem(email)
   if (problem) return { ok: false, error: problem }
+  if (await over(['ip:' + ip, 600, POSTS_PER_IP])) return TOO_MANY   // before any sheet read
 
   // Answers only yes or no: nothing stored for the email is sent back. A new email on a domain with no mail server is
   // refused here, so the page can say so before the details
   if (data.kind === 'lookup') {
-    if (await over(['lookup-ip:' + ip, 600, LOOKUPS_PER_IP])) return { ok: false, error: 'too_many_requests' }
     if (await knownRow(email)) return { ok: true, known: true }
     return (await takesMail(domain)) ? { ok: true, known: false } : { ok: false, error: 'no_mail_domain' }
   }
@@ -94,9 +109,11 @@ async function handle(data: Data, ip: string): Promise<object> {
     if (!name || !company) return { ok: false, error: 'missing_fields' }
     if (phoneProblem(phone)) return { ok: false, error: 'invalid_phone' }
     if (await knownRow(email)) return { ok: true }                 // signed up already (another tab): one row
-    const bad = await checkCode(email, str(data.code, 12))
-    if (bad) return { ok: false, error: bad }
-    const at = await append(RATES_TAB, RATES_HEADERS, [name, company, email, phone, country])
+    const code = await checkCode(email, str(data.code, 12))
+    if (code.bad) return { ok: false, error: code.bad }
+    const row = [name, company, email, phone, country]
+    const at = await append(RATES_TAB, RATES_HEADERS, row).catch(async err => { await code.undo(); throw err })   // the code works again
+    await redis(['SET', 'known:' + hash(email), JSON.stringify(['', ...row]), 'EX', ROWS_FOR / 1000 * 5])   // seen at once by every instance
     await later(post(() => leadCard({ name, company, email, phone, country, at })))
     return { ok: true }
   }
@@ -106,10 +123,12 @@ async function handle(data: Data, ip: string): Promise<object> {
   if (!Object.hasOwn(FLOWS, flow) || !VOLUMES.includes(volume)) return { ok: false, error: 'invalid_choice' }
   const who = await knownRow(email)
   if (!who) return { ok: false, error: 'unknown_email' }          // only someone who passed the rate card form
-  const [fresh] = await redis(['SET', 'request:' + hash(email + ':' + country), '1', 'EX', 600, 'NX'])
+  if (await over(['req-ip:' + ip, 3600, REQUESTS_PER_HOUR], ['req-email:' + hash(email), 3600, REQUESTS_PER_HOUR])) return TOO_MANY
+  const once = 'request:' + hash(email + ':' + country), [fresh] = await redis(['SET', once, '1', 'EX', 600, 'NX'])
   if (fresh !== 'OK') return { ok: true }                          // the same request again within 10 minutes: one row
   const notes = str(data.notes, 1000)
   const at = await append(REQUESTS_TAB, REQUESTS_HEADERS, [country, flow, volume, website, email, notes])
+    .catch(async err => { await redis(['DEL', once]); throw err }) // not stored: a retry is not a repeat
   await later(post(() => corridorCard({ country, iso: str(data.iso, 2), flow, volume, website, email, notes,
     name: who[1] ?? '', company: who[2] ?? '', phone: (who[4] ?? '').replace(/^'/, ''), at })))
   return { ok: true }
@@ -121,18 +140,21 @@ async function sendCode(email: string, ip: string): Promise<object> {
   if (!apiKey || !template) { console.error('BREVO_API_KEY or BREVO_OTP_TEMPLATE_ID is not set'); return { ok: false, error: 'code_unavailable' } }
   const id = hash(email), wait = 'otp-wait:' + id
 
-  // One code a minute per email: taking the wait key first means two posts at once can't both send
-  const [took, ttl] = await redis(['SET', wait, '1', 'EX', OTP_COOLDOWN, 'NX'], ['TTL', wait])
-  if (took !== 'OK') return { ok: true, sent: true, wait: Math.max(1, Number(ttl)) }
-  if (await over(['otp-email:' + id, 3600, CODES_PER_EMAIL], ['otp-ip:' + ip, 3600, CODES_PER_IP], ['otp-all', 3600, CODES_PER_HOUR])) {
-    await redis(['DEL', wait])
+  // Per IP first, before the email's keys: a sender over its limit stops here and uses up no one else's codes
+  if (await over(['otp-ip:' + ip, 3600, CODES_PER_IP])) return { ok: false, error: 'too_many_codes' }
+  // One code a minute per email: taking the wait key first means two posts at once can't both send. Over the email's or
+  // everyone's limit, the wait is kept and marked, so posts in the next minute answer the same without counting again
+  const [took, ttl, was] = await redis(['SET', wait, '1', 'EX', OTP_COOLDOWN, 'NX'], ['TTL', wait], ['GET', wait])
+  if (took !== 'OK') return was === 'over' ? { ok: false, error: 'too_many_codes' } : { ok: true, sent: true, wait: Math.max(1, Number(ttl)) }
+  if (await over(['otp-email:' + id, 3600, CODES_PER_EMAIL], ['otp-all', 3600, CODES_PER_HOUR])) {
+    await redis(['SET', wait, 'over', 'KEEPTTL'])
     return { ok: false, error: 'too_many_codes' }
   }
 
   const code = String(randomInt(0, 1_000_000)).padStart(6, '0')
   await redis(['SET', 'otp:' + id, hash(email + ':' + code), 'EX', OTP_TTL], ['DEL', 'otp-tries:' + id])
   try {
-    const res = await get('https://api.brevo.com/v3/smtp/email', {
+    const res = await fetchFor(15000)('https://api.brevo.com/v3/smtp/email', {
       method: 'POST', headers: { 'api-key': apiKey, accept: 'application/json', 'content-type': 'application/json' },
       body: JSON.stringify({ to: [{ email }], templateId: template, params: { email_verification_otp: code } }),
     })
@@ -145,17 +167,19 @@ async function sendCode(email: string, ip: string): Promise<object> {
   return { ok: true, sent: true, wait: OTP_COOLDOWN }
 }
 
-// '' when the code is right (and then it can't be used again), else the reason. Every attempt counts, so a script
-// gets OTP_TRIES guesses per code. A new code resets the count
-async function checkCode(email: string, code: string): Promise<string> {
-  const id = hash(email)
-  const [tries, , stored] = await redis(['INCR', 'otp-tries:' + id], ['EXPIRE', 'otp-tries:' + id, OTP_TTL, 'NX'], ['GET', 'otp:' + id])
-  if (stored == null) return 'expired_code'
-  if (Number(tries) > OTP_TRIES) return 'too_many_tries'
+// bad is '' when the code is right (and then it can't be used again), else the reason. Every attempt counts, so a
+// script gets OTP_TRIES guesses per code. A new code resets the count. undo puts a used code back for the rest of its
+// 10 minutes, when the row could not be stored
+async function checkCode(email: string, code: string): Promise<{ bad: string, undo: () => Promise<unknown> }> {
+  const id = hash(email), key = 'otp:' + id, none = async () => {}
+  const [tries, , stored, left] = await redis(['INCR', 'otp-tries:' + id], ['EXPIRE', 'otp-tries:' + id, OTP_TTL, 'NX'], ['GET', key], ['PTTL', key])
+  if (stored == null) return { bad: 'expired_code', undo: none }
+  if (Number(tries) > OTP_TRIES) return { bad: 'too_many_tries', undo: none }
   const given = Buffer.from(hash(email + ':' + code)), want = Buffer.from(String(stored))
-  if (!/^\d{6}$/.test(code) || given.length !== want.length || !timingSafeEqual(given, want)) return Number(tries) >= OTP_TRIES ? 'too_many_tries' : 'wrong_code'
-  const [gone] = await redis(['DEL', 'otp:' + id])                 // one use: only the post that deletes it wins
-  return gone === 1 ? '' : 'expired_code'
+  if (!/^\d{6}$/.test(code) || given.length !== want.length || !timingSafeEqual(given, want)) return { bad: Number(tries) >= OTP_TRIES ? 'too_many_tries' : 'wrong_code', undo: none }
+  const [gone] = await redis(['DEL', key])                          // one use: only the post that deletes it wins
+  if (gone !== 1) return { bad: 'expired_code', undo: none }
+  return { bad: '', undo: () => Number(left) > 0 ? redis(['SET', key, String(stored), 'PX', Number(left), 'NX'], ['DECR', 'otp-tries:' + id]).catch(() => {}) : none() }
 }
 
 // ── Upstash Redis over its REST API: one round trip per call, the replies in order ──
@@ -168,10 +192,14 @@ async function redis(...commands: (string | number)[][]): Promise<unknown[]> {
   return out.map(r => { if (r.error) throw new Error('Redis: ' + r.error); return r.result })
 }
 
-// Counts one more for each [key, window in seconds, limit]; true when any is now over its limit
+// Counts one more for each [key, window in seconds, limit] in turn, and stops at the first one now over its limit
+// (true): a later counter is not used up by posts an earlier one refused
 async function over(...limits: [string, number, number][]): Promise<boolean> {
-  const out = await redis(...limits.flatMap(([key, ttl]) => [['INCR', key], ['EXPIRE', key, ttl, 'NX']]))
-  return limits.some(([, , max], i) => Number(out[i * 2]) > max)
+  for (const [key, ttl, max] of limits) {
+    const [n] = await redis(['INCR', key], ['EXPIRE', key, ttl, 'NX'])
+    if (Number(n) > max) return true
+  }
+  return false
 }
 
 // ── Google Sheet through a service account: a signed JWT buys an hour's access token ──
@@ -207,16 +235,26 @@ async function sheetInfo(tab = '') {
 }
 const range = (tab: string, cells: string) => '/values/' + encodeURIComponent("'" + tab + "'!" + cells)
 
-// The "Rate card" row (Received, Name, Company, Email, Phone, Country) whose email is this one, or null
+// The "Rate card" row (Received, Name, Company, Email, Phone, Country) whose email is this one, or null. An instance
+// reads the tab at most once a minute (posts at the same moment share the read); a row added since is in Redis
+let rateRows = { at: 0, rows: Promise.resolve([] as string[][]) }
 async function knownRow(email: string): Promise<string[] | null> {
-  if (!Object.hasOwn((await sheetInfo(RATES_TAB)).tabs, RATES_TAB)) return null
-  const rows = ((await sheets(range(RATES_TAB, 'A2:F'))).values ?? []) as string[][]
+  const [added] = await redis(['GET', 'known:' + hash(email)])
+  if (added) return JSON.parse(String(added))
+  if (Date.now() - rateRows.at > ROWS_FOR) {
+    const read = (async () => Object.hasOwn((await sheetInfo(RATES_TAB)).tabs, RATES_TAB)
+      ? ((await sheets(range(RATES_TAB, 'A2:F'))).values ?? []) as string[][] : [])()
+    rateRows = { at: Date.now(), rows: read }
+    read.catch(() => { if (rateRows.rows === read) rateRows.at = 0 })   // a failed read is not kept
+  }
+  const rows = await rateRows.rows
   for (let i = rows.length - 1; i >= 0; i--) if (String(rows[i][3] ?? '').trim().toLowerCase() === email) return rows[i]
   return null
 }
 
-// Appends [now, ...cells] to a tab (made, with its header row, the first time) and returns where it landed. Cells go
-// in as typed, so the date becomes a date; visitor text that starts like a formula is kept as text
+// Appends [now, ...cells] to a tab (made, with its header row, the first time) and returns where it landed. The date
+// goes in as typed, so it becomes a date; every visitor cell goes in as text (a leading ', which Sheets hides), so
+// none is read as a formula, number or date
 async function append(tab: string, headers: string[], cells: string[]): Promise<{ gid: number, row: number }> {
   const info = await sheetInfo(tab)
   if (!Object.hasOwn(info.tabs, tab)) {
@@ -226,7 +264,7 @@ async function append(tab: string, headers: string[], cells: string[]): Promise<
   }
   const now = new Date().toLocaleString('sv-SE', { timeZone: info.tz, hour12: false })   // 2026-12-16 11:09:52
   const out = await sheets(range(tab, 'A1') + ':append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS',
-    { method: 'POST', body: JSON.stringify({ values: [[now, ...cells.map(c => /^[=+\-@\t\r]/.test(c) ? "'" + c : c)]] }) })
+    { method: 'POST', body: JSON.stringify({ values: [[now, ...cells.map(c => c && "'" + c)]] }) })
   return { gid: info.tabs[tab], row: Number(/(\d+)$/.exec(out.updates.updatedRange)?.[1]) }
 }
 
@@ -288,12 +326,29 @@ async function wikidata(domain: string) {
   }
 }
 
-// The company's own one-line description: the meta description (or og:description) of its home page
+// The company's own one-line description: the meta description (or og:description) of its home page. Follows up to 3
+// redirects, each to a public https host by name (no IP, port or local name), and reads at most 200 KB
 async function siteDescription(domain: string): Promise<string> {
   try {
-    const res = await get('https://' + domain, { headers: { 'user-agent': 'Mozilla/5.0 (compatible; zapyd-rates-card/1.0)' } })
-    if (!res.ok) return ''
-    const head = (await res.text()).slice(0, 200000)
+    let url = new URL('https://' + domain), res: Response | undefined
+    for (let hop = 0; hop <= 3; hop++) {
+      if (url.protocol !== 'https:' || url.port || url.username || !/\.[a-z]{2,}$/i.test(url.hostname) || /\.(localhost|local|internal)$/i.test(url.hostname)) return ''
+      res = await get(url.href, { redirect: 'manual', headers: { 'user-agent': 'Mozilla/5.0 (compatible; zapyd-rates-card/1.0)' } })
+      const to = res.headers.get('location')
+      if (res.status < 300 || res.status > 399 || !to) break
+      await res.body?.cancel()
+      url = new URL(to, url)
+    }
+    if (!res?.ok || !res.body || !/html/i.test(res.headers.get('content-type') ?? '')) return ''
+    const reader = res.body.getReader(), utf8 = new TextDecoder()
+    let head = ''
+    while (head.length < 200000) {
+      const { done, value } = await reader.read()
+      if (done) break
+      head += utf8.decode(value, { stream: true })
+    }
+    await reader.cancel().catch(() => {})
+    head = head.slice(0, 200000)
     const tag = (head.match(/<meta\b[^>]*>/gi) ?? []).find(t => /(name|property)\s*=\s*["'](og:)?description["']/i.test(t)) ?? ''
     const m = /content\s*=\s*"([^"]*)"|content\s*=\s*'([^']*)'/i.exec(tag)
     const text = m ? (m[1] ?? m[2]).replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#0?39;|&apos;/g, "'").replace(/&lt;/g, '<')

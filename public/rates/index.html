@@ -550,7 +550,7 @@ form.addEventListener('submit', async e => {
     form.hidden = true; $('reqDone').hidden = false; $('reqOk').focus()
   } catch (err) {
     if (err.message === 'unknown_email') return relock()
-    showError("Couldn't send. Check your connection and try again.")
+    showError(err.message === 'too_many_requests' ? 'Too many requests from here. Try again in an hour.' : "Couldn't send. Check your connection and try again.")
   } finally { btn.removeAttribute('aria-busy') }
 })
 
@@ -689,7 +689,8 @@ const LEAD_ERRORS = {
   wrong_code: "That code isn't right. Check the email we sent and try again.",
   expired_code: 'That code has expired. Send a new one.',
   too_many_tries: 'Too many tries. Send a new code.',
-  too_many_codes: 'Too many codes for this email. Try again in an hour.',
+  too_many_codes: 'Too many codes sent. Try again in an hour.',
+  too_many_requests: 'Too many tries from here. Try again in a few minutes.',
   code_unavailable: "We couldn't send the code just now. Try again in a minute.",
   get no_mail_domain() { return noMail() },
   missing_fields: 'Add your name and company.',
