@@ -396,12 +396,12 @@ html { overflow-x: clip; }   /* the page never scrolls sideways, embedded or not
 <script src="phone.js"></script>
 <script src="core.js"></script>
 <script>
-// Google Apps Script web app that appends each request to a Google Sheet (see scripts/request-access.gs).
-// Leave empty while there is no sheet: requests are then simulated and logged to the console.
+// The lead form backend, a Vercel function on this site (api/rates.ts): the email code, the Google Sheet and Slack.
+// `npm run dev` proxies it to production (vite.config.ts). Leave empty to simulate requests in the console.
 const LEAD_KEY = 'zapyd-rates-lead'
 try { Z.unlocked = !!localStorage.getItem(LEAD_KEY) } catch { Z.unlocked = false }
 if (!Z.unlocked) document.body.classList.add('is-gated')
-const REQUEST_URL = 'https://script.google.com/macros/s/AKfycbyJbh93q84n8UPCilHSQ96V-Et_mPbZ4Hf8mN5WoweacCjg3GYdcCjRnUEDby3Su4US/exec'
+const REQUEST_URL = '/api/rates'
 
 Z.boot()
 const $ = id => document.getElementById(id)
@@ -461,7 +461,7 @@ req.addEventListener('cancel', e => { e.preventDefault(); closeRequest() })     
 req.addEventListener('click', e => { if (e.target === req) closeRequest() })                 // backdrop
 $('reqClose').addEventListener('click', closeRequest); $('reqCancel').addEventListener('click', closeRequest); $('reqOk').addEventListener('click', closeRequest)
 
-// ── Spam checks (scripts/request-access.gs repeats the email and phone rules) ──
+// ── Spam checks (api/rates.ts repeats the email and phone rules) ──
 // A work email: a real address on a company domain, not a personal or throwaway inbox. A personal provider is
 // matched by its name on a country domain too (yahoo.co.uk, gmx.de)
 const FREE_MAIL = new Set(('gmail googlemail yahoo ymail rocketmail hotmail outlook live msn windowslive passport icloud me mac aol aim ' +
@@ -503,7 +503,6 @@ const phoneProblem = (c, value) => {
 }
 const send = async payload => {
   if (!REQUEST_URL) { console.info('Request access (simulated; set REQUEST_URL to save it):', payload); return new Promise(r => setTimeout(r, 600)) }
-  // text/plain body keeps this a simple request, so Apps Script needs no CORS preflight
   const res = await fetch(REQUEST_URL, { method: 'POST', body: JSON.stringify(payload) })
   const out = await res.json().catch(() => ({}))
   if (!res.ok || out.ok !== true) throw new Error(out.error || `HTTP ${res.status}`)
@@ -586,8 +585,8 @@ const setStep = step => {
 }
 $('leadChange').addEventListener('click', () => { resetCode(); setStep('email') })
 // True when the sheet already has this email, 'no_mail' when its domain takes no email. Any other failure (no sheet, an
-// older script) or a reply slower than 5 s asks for the details instead. Apps Script is slow to start cold (several seconds), so the lookup runs as soon as the typed
-// email passes its checks, and the page wakes the script while the form is open: Continue usually finds the answer ready
+// older backend) or a reply slower than 5 s asks for the details instead. The lookup runs as soon as the typed email passes
+// its checks, and the page wakes the function while the form is open: Continue usually finds the answer ready
 const lookups = new Map()
 const known = email => {
   if (!REQUEST_URL) return Promise.resolve(false)
@@ -602,7 +601,7 @@ leadForm.elements.email.addEventListener('input', () => {
   clearTimeout(lookupTimer)
   lookupTimer = setTimeout(() => { const v = leadForm.elements.email.value.trim(); if (v && !emailProblem(v)) known(v) }, 400)
 })
-// An invalid email reads nothing and stores nothing, but starts the script
+// An invalid email reads nothing and stores nothing, but starts the function
 if (!Z.unlocked && REQUEST_URL) send({ kind: 'lookup', email: '' }).catch(() => {})
 // The browser keeps the email (older visits kept '1'): the corridor form sends it as the requester
 // The sheet no longer has the stored email (a row removed by hand, or a save that failed): forget it and show the

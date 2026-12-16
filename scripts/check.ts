@@ -152,12 +152,12 @@ const ratesFiats = [...ratesSrc.matchAll(/^\s*M\('[A-Z]{2}', '[^']*', '([A-Z]{3}
 assert.deepEqual(ratesFiats, MARKETS.map((m) => m.fiat).sort(), 'public/rates/core.js markets differ from src/data/markets.json')
 assert.match(ratesSrc, /M\('US', [^\n]*\{ payin: true, payout: false \}\)/, 'the Rates page shows the USA as payin only')
 
-// The page and the Apps Script refuse the same personal and throwaway email domains.
+// The page and its backend refuse the same personal and throwaway email domains.
 const words = (src: string, name: string) => src.match(new RegExp(`const ${name} = (?:new Set\\()?\\(((?:'[^']*'(?: \\+\\s*)?)+)\\)`))?.[1].replace(/'\s*\+\s*'|'/g, '')
-const page = readFileSync(new URL('../public/rates/index.html', import.meta.url), 'utf8'), gs = readFileSync(new URL('./request-access.gs', import.meta.url), 'utf8')
+const page = readFileSync(new URL('../public/rates/index.html', import.meta.url), 'utf8'), api = readFileSync(new URL('../api/rates.ts', import.meta.url), 'utf8')
 for (const name of ['FREE_MAIL', 'DISPOSABLE']) {
   assert((words(page, name)?.split(' ').length ?? 0) > 20, `${name} not found in public/rates/index.html`)
-  assert.equal(words(page, name), words(gs, name), `${name} differs between public/rates/index.html and scripts/request-access.gs`)
+  assert.equal(words(page, name), words(api, name), `${name} differs between public/rates/index.html and api/rates.ts`)
 }
 
 console.log(`ok: ${flows} flows`)
