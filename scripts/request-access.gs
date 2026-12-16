@@ -19,7 +19,7 @@
  *
  * The page posts JSON as text/plain (a simple request, so no CORS preflight) and expects { ok: true }. Spam: a hidden
  * honeypot field, a time trap (`elapsed` under 2.5 s), the page's work email and phone checks, the emailed code, and
- * one row per person (and country) every 10 minutes.
+ * one corridor row per person and country every 10 minutes (a rate card row needs a new code each time).
  */
 const SHEET_NAME = 'Requests'
 const HEADERS = ['Received', 'Country', 'Flow', 'Monthly volume', 'Website', 'Email', 'Notes']
@@ -61,7 +61,6 @@ function doPost(e) {
     if (knownRow(email)) return reply({ ok: true })                 // signed up already (another tab): one row
     const bad = checkCode(email, clean(data.code, 12))
     if (bad) return reply({ ok: false, error: bad })
-    if (seen('rates:' + email)) return reply({ ok: true })          // the same person again within 10 minutes: one row
     const row = [new Date(), cell(data.name, 120), cell(data.company, 120), cell(email, 200), cell(phone, 30), cell(data.country, 80)]
     const at = append(RATES_SHEET, RATES_HEADERS, row)
     notify(leadCard({ name: clean(data.name, 120), company: clean(data.company, 120), email: email, phone: phone, country: clean(data.country, 80), row: at }))
@@ -85,23 +84,36 @@ function doPost(e) {
 
 // ── One-time code: 6 digits, stored only as a hash in the script cache, emailed through Brevo ──
 function sendCode(email) {
-  const cache = CacheService.getScriptCache(), key = 'otp:' + hash(email)
-  const last = JSON.parse(cache.get(key) || 'null')
-  if (last && Date.now() - last.t < OTP_COOLDOWN * 1000) return { ok: true, sent: true, wait: Math.ceil(OTP_COOLDOWN - (Date.now() - last.t) / 1000) }
-  if (count('otp-sends:' + hash(email), 3600) > OTP_PER_HOUR || count('otp-sends:all', 3600) > OTP_ALL_PER_HOUR) return { ok: false, error: 'too_many_codes' }
-
-  // A UUID comes from a secure random source; Math.random does not
-  const code = String(parseInt(Utilities.getUuid().replace(/-/g, '').slice(0, 12), 16) % 1000000).padStart(6, '0')
   const props = PropertiesService.getScriptProperties()
   const apiKey = props.getProperty('BREVO_API_KEY'), template = Number(props.getProperty('BREVO_OTP_TEMPLATE_ID'))
   if (!apiKey || !template) { console.error('BREVO_API_KEY or BREVO_OTP_TEMPLATE_ID is not set'); return { ok: false, error: 'code_unavailable' } }
+
+  // Under the lock: the cooldown, the counters and the new code, so a wrong guess checked at the same time can't write
+  // the old code back over the new one. The email goes out after the lock is released (Brevo can take a second or two)
+  const cache = CacheService.getScriptCache(), key = 'otp:' + hash(email), lock = LockService.getScriptLock()
+  let code
+  lock.waitLock(10000)
+  try {
+    const last = JSON.parse(cache.get(key) || 'null')
+    if (last && Date.now() - last.t < OTP_COOLDOWN * 1000) return { ok: true, sent: true, wait: Math.ceil(OTP_COOLDOWN - (Date.now() - last.t) / 1000) }
+    if (count('otp-sends:' + hash(email), 3600) > OTP_PER_HOUR || count('otp-sends:all', 3600) > OTP_ALL_PER_HOUR) return { ok: false, error: 'too_many_codes' }
+    // A UUID comes from a secure random source; Math.random does not
+    code = String(parseInt(Utilities.getUuid().replace(/-/g, '').slice(0, 12), 16) % 1000000).padStart(6, '0')
+    cache.put(key, JSON.stringify({ h: hash(email + ':' + code), n: 0, t: Date.now() }), OTP_TTL)
+  } finally {
+    lock.releaseLock()
+  }
+
   const res = UrlFetchApp.fetch('https://api.brevo.com/v3/smtp/email', {
     method: 'post', contentType: 'application/json', muteHttpExceptions: true,
     headers: { 'api-key': apiKey, accept: 'application/json' },
     payload: JSON.stringify({ to: [{ email: email }], templateId: template, params: { email_verification_otp: code } }),
   })
-  if (res.getResponseCode() >= 300) { console.error('Brevo ' + res.getResponseCode() + ': ' + res.getContentText().slice(0, 300)); return { ok: false, error: 'code_unavailable' } }
-  cache.put(key, JSON.stringify({ h: hash(email + ':' + code), n: 0, t: Date.now() }), OTP_TTL)
+  if (res.getResponseCode() >= 300) {
+    console.error('Brevo ' + res.getResponseCode() + ': ' + res.getContentText().slice(0, 300))
+    cache.remove(key)                          // not sent: no code to check, and no cooldown before trying again
+    return { ok: false, error: 'code_unavailable' }
+  }
   return { ok: true, sent: true, wait: OTP_COOLDOWN }
 }
 
@@ -167,7 +179,7 @@ const FLOW_NAMES = { payout: 'Payout', payin: 'Payin', both: 'Payin and payout' 
 function leadCard(d) {
   const domain = d.email.split('@')[1]
   return {
-    text: 'New rate card sign-up: ' + d.name + ', ' + d.company + ' (' + d.email + ')',
+    text: esc('New rate card sign-up: ' + d.name + ', ' + d.company + ' (' + d.email + ')'),
     blocks: [
       { type: 'header', text: { type: 'plain_text', text: 'New rate card sign-up', emoji: true } },
       withLogo({ type: 'section', text: { type: 'mrkdwn', text: '*' + esc(d.name) + '* from *' + esc(d.company) + '* signed up to see the rates.\n' +
@@ -188,14 +200,14 @@ function corridorCard(d) {
       esc(d.country) + '*.\n' + contact(d.email, d.phone, d.website) } }, host),
     { type: 'section', fields: [field('Flow', FLOW_NAMES[d.flow]), field('Monthly volume', esc(d.volume))] },
   ]
-  if (d.notes) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: '*Note*\n' + esc(d.notes).split('\n').map(l => '>' + l).join('\n') } })
-  blocks.push(stamp(d.row, 'Requests', 'Signed up with a verified email'), buttons(d.row, { text: 'Visit ' + host, url: d.website }))
-  return { text: 'Corridor request: ' + d.country + ' (' + FLOW_NAMES[d.flow] + ', ' + d.volume + ') from ' + d.email, blocks: blocks }
+  if (d.notes) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: ('*Note*\n' + esc(d.notes).split('\n').map(l => '>' + l).join('\n')).slice(0, 2900) } })
+  blocks.push(stamp(d.row, 'Requests', 'Signed up on the rate card'), buttons(d.row, { text: 'Visit ' + host, url: d.website }))
+  return { text: esc('Corridor request: ' + d.country + ' (' + FLOW_NAMES[d.flow] + ', ' + d.volume + ') from ' + d.email), blocks: blocks }
 }
 
 // Email, phone and website on one line under the summary
 const contact = (email, phone, site) => ['<mailto:' + email + '|' + esc(email) + '>', esc(phone),
-  '<' + site + '|' + esc(site.replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/\/$/, '')) + '>'].filter(Boolean).join('  ·  ')
+  '<' + esc(site) + '|' + esc(site.replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/\/$/, '')) + '>'].filter(Boolean).join('  ·  ')
 const field = (label, value) => ({ type: 'mrkdwn', text: '*' + label + '*\n' + (value || '-') })
 // The company's favicon beside the summary (dropped again if Slack can't fetch it, see notify)
 const withLogo = (block, domain) => Object.assign(block, { accessory: { type: 'image', alt_text: domain,
@@ -265,7 +277,7 @@ function seen(key) {
 function siteUrl(v) {
   v = clean(v, 300); if (!v) return ''
   if (!/^https?:\/\//i.test(v)) v = 'https://' + v
-  return /^https?:\/\/[^\s/?#]+\.[^\s/?#]{2,}([/?#]\S*)?$/i.test(v) ? v : ''
+  return /^https?:\/\/[^\s/?#]+\.[^\s/?#]{2,}([/?#]\S*)?$/i.test(v) && !/[<>|"]/.test(v) ? v : ''   // no Slack link markup
 }
 
 function clean(v, max) { return String(v == null ? '' : v).trim().slice(0, max) }

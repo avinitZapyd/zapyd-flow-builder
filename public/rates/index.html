@@ -380,8 +380,8 @@ html { overflow-x: clip; }   /* the page never scrolls sideways, embedded or not
         </div>
       </div>
       <div class="req__step" id="leadCode" hidden>
-        <label class="req__field"><span>Verification code</span><input class="input req__code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]*" placeholder="000000" aria-describedby="leadResendText" required></label>
-        <div class="req__resend"><span id="leadResendText" aria-live="polite"></span><button type="button" class="req__who-edit" id="leadResend">Resend code</button></div>
+        <label class="req__field"><span>Verification code</span><input class="input req__code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="12" pattern="[0-9]*" placeholder="000000" aria-describedby="leadResendText" required></label>
+        <div class="req__resend"><span id="leadResendText"></span><span class="req__hp" id="leadLive" aria-live="polite"></span><button type="button" class="req__who-edit" id="leadResend">Resend code</button></div>
       </div>
       <input class="req__hp" name="fax" tabindex="-1" autocomplete="off" aria-hidden="true">
       <p class="req__error" id="leadError" role="alert" hidden></p>
@@ -540,7 +540,8 @@ form.addEventListener('submit', async e => {
     const dds = $('reqSum').querySelectorAll('dd'); dds[0].append(country.name); dds[1].append(site.host || url.hostname)   // text nodes: never markup
     form.hidden = true; $('reqDone').hidden = false; $('reqOk').focus()
   } catch (err) {
-    showError(err.message === 'unknown_email' ? 'Use the work email you gave to see the rates.' : "Couldn't send. Check your connection and try again.")
+    if (err.message === 'unknown_email') return relock()
+    showError("Couldn't send. Check your connection and try again.")
   } finally { btn.removeAttribute('aria-busy') }
 })
 
@@ -594,6 +595,13 @@ leadForm.elements.email.addEventListener('input', () => {
 // An invalid email reads nothing and stores nothing, but starts the script
 if (!Z.unlocked && REQUEST_URL) send({ kind: 'lookup', email: '' }).catch(() => {})
 // The browser keeps the email (older visits kept '1'): the corridor form sends it as the requester
+// The sheet no longer has the stored email (a row removed by hand, or a save that failed): forget it and show the
+// rate card form again; the visitor can send the request once it's done
+const relock = () => {
+  try { localStorage.removeItem(LEAD_KEY) } catch {}
+  Z.unlocked = false; closeDialog(req); document.body.classList.add('is-gated')
+  leadForm.elements.email.value = ''; resetCode(); leadStep = 'email'; setTimeout(open, Z.REDUCED ? 0 : 160)
+}
 const unlock = () => { try { localStorage.setItem(LEAD_KEY, leadForm.elements.email.value.trim().toLowerCase()) } catch {} Z.unlocked = true; closeDialog(lead); reveal() }
 // ── Phone country code: every region libphonenumber dials (phone.js, scripts/gen-phone.py), names from the browser (Intl) ──
 const regionName = new Intl.DisplayNames(['en'], { type: 'region' })
@@ -674,13 +682,15 @@ const LEAD_ERRORS = {
   too_many_tries: 'Too many tries. Send a new code.',
   too_many_codes: 'Too many codes for this email. Try again in an hour.',
   code_unavailable: "We couldn't send the code just now. Try again in a minute.",
+  missing_fields: 'Add your name and company.',
+  invalid_phone: 'Check the phone number.',
 }
 let resendAt = 0, resendTimer = 0
 const tickResend = () => {
   const left = Math.ceil((resendAt - Date.now()) / 1000)
-  $('leadResend').disabled = left > 0
+  $('leadResend').disabled = left > 0 || $('leadSubmit').hasAttribute('aria-busy')
   $('leadResendText').textContent = left > 0 ? `You can send a new code in ${left}s.` : "Didn't get it? Check spam, or"
-  if (left <= 0) clearInterval(resendTimer)
+  if (left <= 0) { clearInterval(resendTimer); $('leadLive').textContent = 'You can send a new code now.' }
 }
 // True when the script already knows the email (then no code is sent)
 const sendCode = async () => {
@@ -688,12 +698,13 @@ const sendCode = async () => {
   const out = await send({ kind: 'otp', email: f.email.value.trim(), fax: f.fax.value, elapsed: Date.now() - leadAt })
   if (out.known) return true
   resendAt = Date.now() + (out.wait ?? 60) * 1000; clearInterval(resendTimer); resendTimer = setInterval(tickResend, 1000); tickResend()
+  $('leadLive').textContent = `We sent a code to ${f.email.value.trim()}.`
   return false
 }
 const resetCode = () => { leadForm.elements.code.value = ''; clearInterval(resendTimer) }
 $('leadResend').addEventListener('click', async () => {
   const btn = $('leadResend'); btn.disabled = true; leadError(''); resetCode()
-  try { if (await sendCode()) return unlock(); $('leadResendText').textContent = 'We sent a new code.'; leadForm.elements.code.focus() }
+  try { if (await sendCode()) return unlock(); leadForm.elements.code.focus() }
   catch (err) { leadError(LEAD_ERRORS[err.message] ?? "Couldn't send the code. Check your connection and try again."); btn.disabled = false }
 })
 // Six digits typed or pasted (spaces and dashes dropped) send the form
@@ -710,14 +721,15 @@ leadForm.addEventListener('submit', async e => {
     const code = f.code.value.trim(), msg = /^\d{6}$/.test(code) ? '' : 'Enter the 6-digit code from the email.'
     f.code.setAttribute('aria-invalid', !!msg)
     if (msg) { leadError(msg); f.code.focus(); return }
-    btn.setAttribute('aria-busy', 'true'); leadError('')
+    btn.setAttribute('aria-busy', 'true'); leadError(''); $('leadResend').disabled = true
     try {
       await send({ kind: 'rates', name: f.name.value.trim(), company: f.company.value.trim(), email: f.email.value.trim(), phone: `+${cc.dial} ${f.phone.value.trim()}`, country: Z.cur().name, code, fax: f.fax.value, elapsed: Date.now() - leadAt })
       clearInterval(resendTimer); unlock()
     } catch (err) {
+      if (['missing_fields', 'invalid_phone'].includes(err.message)) { resetCode(); setStep('more'); return leadError(LEAD_ERRORS[err.message]) }
       f.code.setAttribute('aria-invalid', 'true'); f.code.select()
       leadError(LEAD_ERRORS[err.message] ?? "Couldn't check the code. Check your connection and try again.")
-    } finally { btn.removeAttribute('aria-busy') }
+    } finally { btn.removeAttribute('aria-busy'); if (leadStep === 'code') tickResend() }
     return
   }
   if (leadStep === 'email') {
