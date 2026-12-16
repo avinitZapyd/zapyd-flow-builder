@@ -8,7 +8,7 @@
  *
  * Setup (about 10 minutes):
  *   1. Create a Google Sheet. Open Extensions > Apps Script, delete the sample code and paste this file.
- *   2. Project Settings > Script Properties:
+ *   2. Project Settings > Script Properties (the script also calls dns.google, which needs no key):
  *        BREVO_API_KEY          Brevo API key (the one atlas uses works)
  *        BREVO_OTP_TEMPLATE_ID  a Brevo transactional template that shows {{ params.email_verification_otp }}
  *        SLACK_WEBHOOK_URL      a Slack Incoming Webhook for the channel that gets the cards (optional)
@@ -46,11 +46,16 @@ function doPost(e) {
   const problem = emailProblem(email)
   if (problem) return reply({ ok: false, error: problem })
 
-  // Answers only yes or no: nothing stored for the email is sent back
-  if (data.kind === 'lookup') return reply({ ok: true, known: !!knownRow(email) })
+  // Answers only yes or no: nothing stored for the email is sent back. A new email on a domain with no mail server
+  // is refused here, so the page can say so before the details
+  if (data.kind === 'lookup') {
+    if (knownRow(email)) return reply({ ok: true, known: true })
+    return reply(mailHosts(email.split('@')[1]) ? { ok: true, known: false } : { ok: false, error: 'no_mail_domain' })
+  }
 
   if (data.kind === 'otp') {
     if (knownRow(email)) return reply({ ok: true, known: true })   // already on the sheet: no code needed
+    if (!mailHosts(email.split('@')[1])) return reply({ ok: false, error: 'no_mail_domain' })
     return reply(sendCode(email))
   }
 
@@ -173,6 +178,27 @@ function append(name, headers, row) {
   }
 }
 
+// ── Mail check: a work email's domain must take email. MX records over Google's DNS-over-HTTPS, no key, cached 6 hours ──
+// The domain's mail servers, [] when it has none (it can't receive email), or null when DNS can't be reached
+function mxLookup(domain) {
+  const cache = CacheService.getScriptCache(), key = 'mx:' + domain, hit = cache.get(key)
+  if (hit) return JSON.parse(hit)
+  try {
+    const res = UrlFetchApp.fetch('https://dns.google/resolve?type=MX&name=' + encodeURIComponent(domain), { muteHttpExceptions: true })
+    if (res.getResponseCode() !== 200) return null
+    const out = JSON.parse(res.getContentText())
+    if (out.Status !== 0 && out.Status !== 3) return null                 // 3: no such domain
+    const hosts = (out.Answer || []).filter(a => a.type === 15).map(a => String(a.data).split(' ').pop().replace(/\.$/, '').toLowerCase())
+      .filter(h => h)                                                       // "0 ." is a null MX: takes no mail
+    cache.put(key, JSON.stringify(hosts), 21600)
+    return hosts
+  } catch (err) {
+    return null
+  }
+}
+// False only when DNS answered and the domain takes no mail; a DNS outage lets the visitor through
+const mailHosts = domain => { const h = mxLookup(domain); return h === null || h.length > 0 }
+
 // ── Slack: one Block Kit card per new row, to the SLACK_WEBHOOK_URL channel. A failed post never fails the form ──
 const FLOW_NAMES = { payout: 'Payout', payin: 'Payin', both: 'Payin and payout' }
 
@@ -240,12 +266,22 @@ function notify(card) {
 
 // The page's checks again (public/rates/index.html), since anyone can post here: a work email, not a personal or
 // throwaway inbox; a phone as +<country code> <number>, 7 to 15 digits, not one repeated digit or a 0123456789 run.
-const FREE_MAIL = ('gmail googlemail yahoo ymail rocketmail hotmail outlook live msn icloud me mac aol proton protonmail pm gmx ' +
-  'yandex zoho zohomail rediffmail mail inbox tutanota tuta fastmail hey web qq 163 126 sina naver daum hanmail rambler seznam libero ' +
-  'comcast.net verizon.net att.net sbcglobal.net btinternet.com sky.com orange.fr free.fr laposte.net t-online.de wp.pl o2.pl interia.pl bk.ru list.ru').split(' ')
-const DISPOSABLE = ('mailinator guerrillamail sharklasers grr 10minutemail tempmail temp-mail yopmail trashmail getnada nada dispostable ' +
-  'maildrop mailnesia throwawaymail fakeinbox mintemail mohmal emailondeck tempr discard spamgourmet burnermail moakt 33mail mytemp ' +
-  'tempinbox mailcatch spambox mailpoof tempmailo emailfake fakemail inboxkitten 1secmail').split(' ')
+const FREE_MAIL = ('gmail googlemail yahoo ymail rocketmail hotmail outlook live msn windowslive passport icloud me mac aol aim ' +
+  'proton protonmail pm gmx yandex ya zoho zohomail rediffmail rediff indiatimes mail email inbox tutanota tuta ' +
+  'tutamail fastmail hey duck skiff posteo mailbox mailfence runbox disroot riseup lycos excite juno usa web qq ' +
+  '163 126 139 189 yeah sina sohu aliyun foxmail naver daum hanmail nate rambler seznam libero virgilio tiscali ' +
+  'wanadoo freenet arcor bigpond optusnet ntlworld btinternet abv ukr bk list comcast.net verizon.net att.net ' +
+  'sbcglobal.net bellsouth.net earthlink.net netzero.net optonline.net cox.net charter.net shaw.ca rogers.com ' +
+  'sympatico.ca telus.net xtra.co.nz sky.com virginmedia.com talktalk.net blueyonder.co.uk orange.fr sfr.fr ' +
+  'free.fr alice.it laposte.net t-online.de wp.pl o2.pl op.pl onet.pl interia.pl centrum.cz vsnl.net').split(' ')
+const DISPOSABLE = ('mailinator guerrillamail guerrillamailblock pokemail spam4 sharklasers grr 10minutemail 20minutemail ' +
+  '30minutemail minuteinbox tempmail temp-mail tempmailo tempmailaddress tempail tmail tmpmail tmpeml emltmp ' +
+  'mailtemp yopmail trashmail trash-mail mytrashmail trashmailer wegwerfmail getnada nada dispostable maildrop ' +
+  'mailnesia mailsac mailnull harakirimail throwawaymail throwam fakeinbox fakemail fakemailgenerator emailfake ' +
+  'mintemail mohmal emailondeck emailnator tempr discard spamgourmet spamex burnermail moakt 33mail mytemp ' +
+  'tempinbox mailcatch spambox mailpoof inboxkitten 1secmail dropmail crazymailing mailexpire incognitomail ' +
+  'deadaddress mailmetrash jetable getairmail mail7 byom luxusmail linshiyouxiang armyspy cuvox dayrep einrot ' +
+  'fleckens gustr jourrapide rhyta superrito teleworm').split(' ')
 
 function emailProblem(email) {
   const m = email.match(/^[a-z0-9](?:[a-z0-9._%+'-]{0,62}[a-z0-9])?@((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24})$/)
