@@ -4,15 +4,18 @@
  * form asks for the email first (kind "lookup"): an email already on the "Rate card" tab sees the rates at once. A new
  * email gets a 6-digit code by email (kind "otp", sent through Brevo like atlas's sign-in code), and its row is stored
  * only when the "rates" post carries that code. A corridor request is taken only from an email on the "Rate card" tab.
- * Each new row posts a card to Slack.
+ * Each new row posts a card to Slack, a few seconds later, with what the company does and how big it is.
  *
  * Setup (about 10 minutes):
  *   1. Create a Google Sheet. Open Extensions > Apps Script, delete the sample code and paste this file.
- *   2. Project Settings > Script Properties (the script also calls dns.google and the public RDAP registries, which need no key):
+ *   2. Project Settings > Script Properties (the script also calls dns.google, Wikidata and the company's website, no key):
  *        BREVO_API_KEY          Brevo API key (the one atlas uses works)
  *        BREVO_OTP_TEMPLATE_ID  a Brevo transactional template that shows {{ params.email_verification_otp }}
  *        SLACK_WEBHOOK_URL      a Slack Incoming Webhook for the channel that gets the cards (optional)
- *   3. Deploy > New deployment > type "Web app". Execute as: Me. Who has access: Anyone. Deploy and authorise.
+ *        PDL_API_KEY            a People Data Labs key, free for 100 companies a month at peopledatalabs.com (optional):
+ *                               adds headcount, industry, founding year and LinkedIn for companies Wikidata doesn't know
+ *   3. Deploy > New deployment > type "Web app". Execute as: Me. Who has access: Anyone. Deploy and authorise (the
+ *      script asks for external requests and for triggers: the Slack card is sent by a one-off trigger).
  *   4. Copy the web app URL (ends in /exec) into REQUEST_URL in public/rates/index.html.
  *   After editing this script, use Deploy > Manage deployments > Edit > New version, or the URL keeps serving
  *   the old code. Deploy the script before the page: the page asks for a code the old script never sends.
@@ -68,7 +71,7 @@ function doPost(e) {
     if (bad) return reply({ ok: false, error: bad })
     const row = [new Date(), cell(data.name, 120), cell(data.company, 120), cell(email, 200), cell(phone, 30), cell(data.country, 80)]
     const at = append(RATES_SHEET, RATES_HEADERS, row)
-    notify(leadCard({ name: clean(data.name, 120), company: clean(data.company, 120), email: email, phone: phone, country: clean(data.country, 80), row: at }))
+    queueCard({ kind: 'lead', name: clean(data.name, 120), company: clean(data.company, 120), email: email, phone: phone, country: clean(data.country, 80), tab: RATES_SHEET, row: at.row })
     return reply({ ok: true })
   }
 
@@ -82,8 +85,8 @@ function doPost(e) {
   const at = append(SHEET_NAME, HEADERS, [
     new Date(), cell(data.country, 80), data.flow, data.volume, website, cell(email, 200), cell(data.notes, 1000),
   ])
-  notify(corridorCard({ country: clean(data.country, 80), iso: clean(data.iso, 2), flow: data.flow, volume: data.volume, website: website,
-    email: email, notes: clean(data.notes, 1000), name: String(who[1]), company: String(who[2]), phone: String(who[4]).replace(/^'/, ''), row: at }))
+  queueCard({ kind: 'corridor', country: clean(data.country, 80), iso: clean(data.iso, 2), flow: data.flow, volume: data.volume, website: website,
+    email: email, notes: clean(data.notes, 1000), name: String(who[1]), company: String(who[2]), phone: String(who[4]).replace(/^'/, ''), tab: SHEET_NAME, row: at.row })
   return reply({ ok: true })
 }
 
@@ -178,18 +181,7 @@ function append(name, headers, row) {
   }
 }
 
-// ── Company facts from public records, no API key: when the email domain was registered (RDAP, from the registry) and who hosts its
-// email (MX records over Google's DNS-over-HTTPS). A big company usually has an old domain and often an enterprise
-// mail gateway; a new domain is worth a second look. Both are cached for 6 hours and any failure shows "-" ──
-const MAIL_HOSTS = [
-  [/google(mail)?\.com$/, 'Google Workspace'], [/outlook\.com$/, 'Microsoft 365'], [/pphosted\.com$|ppe-hosted\.com$/, 'Proofpoint (enterprise gateway)'],
-  [/mimecast\.com$/, 'Mimecast (enterprise gateway)'], [/iphmx\.com$/, 'Cisco Secure Email (enterprise gateway)'],
-  [/barracudanetworks\.com$/, 'Barracuda (security gateway)'], [/zoho\.(com|in|eu)$/, 'Zoho Mail'], [/qq\.com$/, 'Tencent Exmail'],
-  [/mxhichina\.com$|aliyun\.com$/, 'Alibaba Mail'], [/awsapps\.com$|amazonaws\.com$/, 'Amazon WorkMail'], [/messagingengine\.com$/, 'Fastmail'],
-  [/messagelabs\.com$/, 'Broadcom Email Security (enterprise gateway)'], [/trendmicro\.(com|eu)$/, 'Trend Micro (security gateway)'],
-  [/secureserver\.net$/, 'GoDaddy'], [/titan\.email$/, 'Titan'], [/hostinger\.(com|in)$/, 'Hostinger'], [/yandex\.(net|ru)$/, 'Yandex 360'],
-]
-
+// ── Mail check: a work email's domain must take email. MX records over Google's DNS-over-HTTPS, no key, cached 6 hours ──
 // The domain's mail servers, [] when it has none (it can't receive email), or null when DNS can't be reached
 function mxLookup(domain) {
   const cache = CacheService.getScriptCache(), key = 'mx:' + domain, hit = cache.get(key)
@@ -210,48 +202,123 @@ function mxLookup(domain) {
 // False only when DNS answered and the domain takes no mail; a DNS outage lets the visitor through
 const mailHosts = domain => { const h = mxLookup(domain); return h === null || h.length > 0 }
 
+// ── Company profile for the card: what it does and how big it is. Free sources, cached 6 hours, any failure leaves a
+// gap: People Data Labs when PDL_API_KEY is set (headcount for most companies, 100 free a month), Wikidata (well-known
+// companies only), and the description on the company's own website ──
 function company(domain) {
-  const cache = CacheService.getScriptCache(), key = 'co:' + domain, hit = cache.get(key)
+  const cache = CacheService.getScriptCache(), key = 'about:' + domain, hit = cache.get(key)
   if (hit) return JSON.parse(hit)
-  const hosts = mxLookup(domain) || [], first = hosts[0] || ''
-  const known = MAIL_HOSTS.filter(([re]) => hosts.some(h => re.test(h))).map(([, name]) => name)[0]
-  const mail = known || (!first ? '-' : first.endsWith('.' + domain) || first === domain ? 'Own mail server' : esc(first.split('.').slice(-2).join('.')))
-  const out = { since: registered(domain), mail: mail }
+  const pdl = pdlCompany(domain), wd = wikidata(domain), site = siteDescription(domain)
+  const out = {
+    size: pdl.size ? pdl.size + ' employees' + (pdl.count ? ' (about ' + groups(pdl.count) + ')' : '') : wd.count ? 'About ' + groups(wd.count) + ' employees' : '',
+    industry: pdl.industry || wd.industry || '',
+    founded: pdl.founded || '',
+    hq: pdl.hq || '',
+    about: site || pdl.summary || wd.description || '',
+    linkedin: pdl.linkedin || '',
+  }
   cache.put(key, JSON.stringify(out), 21600)
   return out
 }
 
-// "Aug 2013 · 13 years" from the registry's RDAP record; "-" when unknown. The registry for each TLD comes from IANA's
-// RDAP list (cached a day). An email on a subdomain (mail.acme.co.uk) tries its parent domain too
-function registered(domain) {
-  const parts = domain.split('.'), base = rdapBase(parts[parts.length - 1])
-  if (!base) return '-'
-  for (let i = 0; i < Math.min(2, parts.length - 1); i++) {
-    try {
-      const res = UrlFetchApp.fetch(base + 'domain/' + parts.slice(i).join('.'), { muteHttpExceptions: true, headers: { accept: 'application/rdap+json' } })
-      if (res.getResponseCode() !== 200) continue
-      const ev = (JSON.parse(res.getContentText()).events || []).filter(e => e.eventAction === 'registration')[0]
-      if (!ev) return '-'
-      const d = new Date(ev.eventDate), months = Math.floor((Date.now() - d) / 2629800000)
-      const age = months >= 12 ? Math.floor(months / 12) + (months >= 24 ? ' years' : ' year') : months + (months === 1 ? ' month, new domain' : ' months, new domain')
-      return Utilities.formatDate(d, 'UTC', 'MMM yyyy') + '  ·  ' + age
-    } catch (err) { /* try the parent, else "-" */ }
+// People Data Labs company enrichment by website: { size: '51-200', count, industry, founded, hq, summary, linkedin }
+function pdlCompany(domain) {
+  const apiKey = PropertiesService.getScriptProperties().getProperty('PDL_API_KEY')
+  if (!apiKey) return {}
+  try {
+    const res = UrlFetchApp.fetch('https://api.peopledatalabs.com/v5/company/enrich?website=' + encodeURIComponent(domain), { muteHttpExceptions: true, headers: { 'X-Api-Key': apiKey } })
+    if (res.getResponseCode() !== 200) return {}                          // 404: no match, and no credit used
+    const c = JSON.parse(res.getContentText())
+    const cap = s => s ? String(s).charAt(0).toUpperCase() + String(s).slice(1) : ''
+    return { size: c.size || '', count: c.employee_count || 0, industry: cap(c.industry), founded: c.founded ? String(c.founded) : '',
+      hq: c.location && c.location.name ? String(c.location.name).replace(/\b\w/g, ch => ch.toUpperCase()) : '',
+      summary: cap(String(c.summary || c.headline || '').replace(/\s+/g, ' ').trim()), linkedin: c.linkedin_url ? 'https://' + String(c.linkedin_url).replace(/^https?:\/\//, '') : '' }
+  } catch (err) {
+    return {}
   }
-  return '-'
 }
 
-function rdapBase(tld) {
-  const cache = CacheService.getScriptCache(), key = 'rdap:' + tld, hit = cache.get(key)
-  if (hit !== null) return hit
+// Wikidata's entry whose official website is this domain: { count (latest headcount), industry, description }
+function wikidata(domain) {
+  const sites = ['https://', 'https://www.', 'http://', 'http://www.'].map(p => '<' + p + domain + '> <' + p + domain + '/>').join(' ')
+  const query = 'SELECT ?description ?employees ?industryLabel WHERE { VALUES ?site { ' + sites + ' } ?item wdt:P856 ?site . ' +
+    'OPTIONAL { ?item schema:description ?description FILTER(LANG(?description) = "en") } ' +
+    'OPTIONAL { ?item p:P1128 ?st . ?st ps:P1128 ?employees . OPTIONAL { ?st pq:P585 ?at } } OPTIONAL { ?item wdt:P452 ?industry } ' +
+    'SERVICE wikibase:label { bd:serviceParam wikibase:language "en" } } ORDER BY DESC(BOUND(?employees)) DESC(?at) DESC(BOUND(?industryLabel)) LIMIT 1'
   try {
-    const res = UrlFetchApp.fetch('https://data.iana.org/rdap/dns.json', { muteHttpExceptions: true })
+    const res = UrlFetchApp.fetch('https://query.wikidata.org/sparql?format=json&query=' + encodeURIComponent(query), { muteHttpExceptions: true,
+      headers: { accept: 'application/sparql-results+json' } })
+    if (res.getResponseCode() !== 200) return {}
+    const b = JSON.parse(res.getContentText()).results.bindings[0] || {}, v = k => b[k] ? b[k].value : ''
+    const cap = s => s.charAt(0).toUpperCase() + s.slice(1)
+    return { count: Number(v('employees')) || 0, industry: cap(v('industryLabel')), description: cap(v('description')) }
+  } catch (err) {
+    return {}
+  }
+}
+
+// The company's own one-line description: the meta description (or og:description) of its home page
+function siteDescription(domain) {
+  try {
+    const res = UrlFetchApp.fetch('https://' + domain, { muteHttpExceptions: true, followRedirects: true })
     if (res.getResponseCode() !== 200) return ''
-    const svc = JSON.parse(res.getContentText()).services.filter(s => s[0].indexOf(tld) >= 0)[0], base = svc ? svc[1][0].replace(/\/?$/, '/') : ''
-    cache.put(key, base, 86400)
-    return base
+    const head = res.getContentText().slice(0, 200000)
+    const tags = head.match(/<meta\b[^>]*>/gi) || []
+    const tag = tags.filter(t => /(name|property)\s*=\s*["'](og:)?description["']/i.test(t))[0] || ''
+    const m = tag.match(/content\s*=\s*"([^"]*)"|content\s*=\s*'([^']*)'/i)
+    const text = m ? (m[1] || m[2]).replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#0?39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+      .replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim() : ''
+    return text.length >= 20 ? text : ''
   } catch (err) {
     return ''
   }
+}
+
+const groups = n => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+
+// ── Queue: the visitor's request returns at once and a one-off trigger sends the card soon after (Google runs it within
+// about a minute), since the company lookups take 1 to 6 seconds. If the trigger can't be made (the limit is 20), the card is sent now ──
+function queueCard(job) {
+  const props = PropertiesService.getScriptProperties(), lock = LockService.getScriptLock()
+  try {
+    lock.waitLock(10000)
+    try {
+      const queue = JSON.parse(props.getProperty('CARD_QUEUE') || '[]').slice(-40)
+      queue.push(Object.assign(job, { at: Date.now() }))
+      props.setProperty('CARD_QUEUE', JSON.stringify(queue))
+      // A trigger that didn't empty the queue in 5 minutes failed: replace it
+      const mine = ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'sendCards')
+      if (mine.length && queue[0].at < Date.now() - 300000) mine.splice(0).forEach(t => ScriptApp.deleteTrigger(t))
+      if (!mine.length) ScriptApp.newTrigger('sendCards').timeBased().after(1000).create()
+    } finally {
+      lock.releaseLock()
+    }
+  } catch (err) {
+    console.error('Card queue: ' + err)
+    sendCards()
+  }
+}
+
+// Runs from the trigger: takes every queued card, removes the trigger and posts each card with its company profile
+function sendCards() {
+  const props = PropertiesService.getScriptProperties(), lock = LockService.getScriptLock()
+  let jobs
+  lock.waitLock(30000)
+  try {
+    jobs = JSON.parse(props.getProperty('CARD_QUEUE') || '[]')
+    props.deleteProperty('CARD_QUEUE')
+    ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'sendCards').forEach(t => ScriptApp.deleteTrigger(t))
+  } finally {
+    lock.releaseLock()
+  }
+  jobs.forEach(job => {
+    try {
+      const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(job.tab), at = { sheet: sheet, row: job.row }
+      notify(job.kind === 'lead' ? leadCard(Object.assign(job, { row: at })) : corridorCard(Object.assign(job, { row: at })))
+    } catch (err) {
+      console.error('Card: ' + err)
+    }
+  })
 }
 
 // ── Slack: one Block Kit card per new row, to the SLACK_WEBHOOK_URL channel. A failed post never fails the form ──
@@ -264,41 +331,49 @@ function leadCard(d) {
     blocks: [
       { type: 'header', text: { type: 'plain_text', text: 'New rate card sign-up', emoji: true } },
       withLogo({ type: 'section', text: { type: 'mrkdwn', text: contact(d.name, d.company, d.email, 'https://' + domain, d.phone) } }, domain),
-      { type: 'section', fields: [field('Domain registered', co.since), field('Email hosted by', co.mail), field('Market in view', esc(d.country))] },
+    ].concat(profile(co, [field('Market in view', esc(d.country))]), [
       stamp(d.row, 'Rate card', 'Email verified with a one-time code'),
-      buttons(d.row, { text: 'Visit ' + domain, url: 'https://' + domain }),
-    ],
+      buttons(d.row, { text: 'Visit ' + domain, url: 'https://' + domain }, co.linkedin),
+    ]),
   }
 }
 
 function corridorCard(d) {
   const flag = /^[a-z]{2}$/i.test(d.iso) ? d.iso.toUpperCase().replace(/./g, ch => String.fromCodePoint(127397 + ch.charCodeAt(0))) + ' ' : ''
-  const host = d.website.replace(/^https?:\/\//i, '').replace(/^www\./i, '').split(/[/?#]/)[0], co = company(d.email.split('@')[1])
+  const host = d.website.replace(/^https?:\/\//i, '').replace(/^www\./i, '').split(/[/?#]/)[0], co = company(host)
   const blocks = [
     { type: 'header', text: { type: 'plain_text', text: flag + 'Corridor request: ' + d.country, emoji: true } },
     withLogo({ type: 'section', text: { type: 'mrkdwn', text: contact(d.name, d.company || host, d.email, d.website, d.phone) } }, host),
-    { type: 'section', fields: [field('Flow', FLOW_NAMES[d.flow]), field('Monthly volume', esc(d.volume)),
-      field('Domain registered', co.since), field('Email hosted by', co.mail)] },
-  ]
+    { type: 'section', fields: [field('Flow', FLOW_NAMES[d.flow]), field('Monthly volume', esc(d.volume))] },
+  ].concat(profile(co, []))
   if (d.notes) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: ('*Note*\n' + esc(d.notes).split('\n').map(l => '>' + l).join('\n')).slice(0, 2900) } })
-  blocks.push(stamp(d.row, 'Requests', 'Signed up on the rate card'), buttons(d.row, { text: 'Visit ' + host, url: d.website }))
+  blocks.push(stamp(d.row, 'Requests', 'Signed up on the rate card'), buttons(d.row, { text: 'Visit ' + host, url: d.website }, co.linkedin))
   return { text: esc('Corridor request: ' + d.country + ' (' + FLOW_NAMES[d.flow] + ', ' + d.volume + ') from ' + d.email), blocks: blocks }
 }
 
 // One line each: name, company, email, website, phone
 const contact = (name, company, email, site, phone) => ['*' + esc(name || email) + '*', esc(company), '<mailto:' + email + '|' + esc(email) + '>',
   '<' + esc(site) + '|' + esc(site.replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/\/$/, '')) + '>', esc(phone)].filter(Boolean).join('\n')
+// "What they do" and the company facts that are known (size, industry, founded, HQ), then any extra fields
+const profile = (co, extra) => {
+  const facts = [['Company size', co.size], ['Industry', co.industry], ['Founded', co.founded], ['Headquarters', co.hq]]
+    .filter(f => f[1]).map(f => field(f[0], esc(f[1]))).concat(extra)
+  const out = []
+  if (co.about) out.push({ type: 'section', text: { type: 'mrkdwn', text: '*What they do*\n' + esc(co.about).slice(0, 600) } })
+  if (facts.length) out.push({ type: 'section', fields: facts.slice(0, 10) })
+  return out
+}
 const field = (label, value) => ({ type: 'mrkdwn', text: '*' + label + '*\n' + (value || '-') })
 // The company's favicon beside the summary (dropped again if Slack can't fetch it, see notify)
 const withLogo = (block, domain) => Object.assign(block, { accessory: { type: 'image', alt_text: domain,
   image_url: 'https://www.google.com/s2/favicons?domain=' + encodeURIComponent(domain) + '&sz=128' } })
 const stamp = (at, tab, note) => ({ type: 'context', elements: [{ type: 'mrkdwn',
   text: note + '  ·  ' + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'd MMM yyyy, HH:mm z') + '  ·  ' + tab + ' tab, row ' + at.row }] })
-const buttons = (at, site) => ({ type: 'actions', elements: [
+const buttons = (at, site, linkedin) => ({ type: 'actions', elements: [
   { type: 'button', style: 'primary', text: { type: 'plain_text', text: 'Open in sheet' },
     url: at.sheet.getParent().getUrl() + '#gid=' + at.sheet.getSheetId() + '&range=A' + at.row },
   { type: 'button', text: { type: 'plain_text', text: site.text.slice(0, 75) }, url: site.url },
-] })
+].concat(linkedin ? [{ type: 'button', text: { type: 'plain_text', text: 'LinkedIn' }, url: linkedin }] : []) })
 // Slack mrkdwn: escape the three control characters, so visitor text can't add links or @channel
 const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
