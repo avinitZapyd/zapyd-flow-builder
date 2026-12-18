@@ -65,12 +65,19 @@ export async function POST(request: Request): Promise<Response> {
     return reply({ ok: false, error: 'bad_json' })
   }
   try {
-    return reply(await handle(data, (request.headers.get('x-real-ip') || request.headers.get('x-forwarded-for') || '').split(',')[0].trim() || 'unknown'))
+    const h = request.headers, ip = (h.get('x-real-ip') || h.get('x-forwarded-for') || '').split(',')[0].trim() || 'unknown'
+    return reply(await handle(data, ip, { iso: str(h.get('x-vercel-ip-country'), 2).toUpperCase(), city: header(h.get('x-vercel-ip-city')) }))
   } catch (err) {
     console.error('rates:', err)
     return reply({ ok: false, error: 'server_error' }, 500)
   }
 }
+
+// Where the visitor is, from Vercel's IP location headers ('' when unknown, as on localhost). The city is URL-encoded
+type Geo = { iso: string, city: string }
+const header = (v: string | null) => { try { return str(decodeURIComponent(v ?? ''), 80) } catch { return '' } }
+const flag = (iso: string) => /^[A-Z]{2}$/.test(iso) ? iso.replace(/./g, ch => String.fromCodePoint(127397 + ch.charCodeAt(0))) + ' ' : ''
+const countryName = (iso: string) => { try { return /^[A-Z]{2}$/.test(iso) ? new Intl.DisplayNames(['en'], { type: 'region' }).of(iso) ?? iso : '' } catch { return iso } }
 
 const sameSite = (origin: string, url: string) => {
   try {
@@ -81,7 +88,7 @@ const sameSite = (origin: string, url: string) => {
   }
 }
 
-async function handle(data: Data, ip: string): Promise<object> {
+async function handle(data: Data, ip: string, geo: Geo): Promise<object> {
   // Bots fill the hidden "fax" field or send the form within a couple of seconds of opening it: pretend success and
   // store nothing. The lookup has no time trap: an autofilled email is sent at once
   if (data.fax || (data.kind !== 'lookup' && !(Number(data.elapsed) >= 2500))) return { ok: true }
@@ -105,7 +112,8 @@ async function handle(data: Data, ip: string): Promise<object> {
   }
 
   if (data.kind === 'rates') {
-    const name = str(data.name, 120), company = str(data.company, 120), phone = str(data.phone, 30), country = str(data.country, 80)
+    // Country is where the visitor is (by IP), not the market on screen: the form shows before any market is picked
+    const name = str(data.name, 120), company = str(data.company, 120), phone = str(data.phone, 30), country = countryName(geo.iso)
     if (!name || !company) return { ok: false, error: 'missing_fields' }
     if (phoneProblem(phone)) return { ok: false, error: 'invalid_phone' }
     if (await knownRow(email)) return { ok: true }                 // signed up already (another tab): one row
@@ -114,7 +122,7 @@ async function handle(data: Data, ip: string): Promise<object> {
     const row = [name, company, email, phone, country]
     const at = await append(RATES_TAB, RATES_HEADERS, row).catch(async err => { await code.undo(); throw err })   // the code works again
     await redis(['SET', 'known:' + hash(email), JSON.stringify(['', ...row]), 'EX', ROWS_FOR / 1000 * 5])   // seen at once by every instance
-    await later(post(() => leadCard({ name, company, email, phone, country, at })))
+    await later(post(() => leadCard({ name, company, email, phone, geo, at })))
     return { ok: true }
   }
 
@@ -362,7 +370,7 @@ async function siteDescription(domain: string): Promise<string> {
 // ── Slack: one Block Kit card per new row, to the SLACK_WEBHOOK_URL channel, sent after the reply. A failed post
 // never fails the form ──
 type Row = { gid: number, row: number }
-type Lead = { name: string, company: string, email: string, phone: string, country: string, at: Row }
+type Lead = { name: string, company: string, email: string, phone: string, geo: Geo, at: Row }
 type Corridor = { country: string, iso: string, flow: string, volume: string, website: string, email: string, notes: string, name: string, company: string, phone: string, at: Row }
 type Block = Record<string, unknown>
 type Card = { text: string, blocks: Block[] }
@@ -374,7 +382,7 @@ async function leadCard(d: Lead): Promise<Card> {
     blocks: [
       { type: 'header', text: { type: 'plain_text', text: 'New rate card sign-up', emoji: true } },
       withLogo({ type: 'section', text: { type: 'mrkdwn', text: contact(d.name, d.company, d.email, 'https://' + domain, d.phone) } }, domain),
-      ...profile(co, [field('Market in view', esc(d.country))]),
+      ...profile(co, [field('Visitor location (by IP)', esc(flag(d.geo.iso) + [d.geo.city, countryName(d.geo.iso)].filter(Boolean).join(', ')))]),
       await stamp(d.at, RATES_TAB, 'Email verified with a one-time code'),
       buttons(d.at, 'Visit ' + domain, 'https://' + domain, co.linkedin),
     ],
@@ -382,10 +390,9 @@ async function leadCard(d: Lead): Promise<Card> {
 }
 
 async function corridorCard(d: Corridor): Promise<Card> {
-  const flag = /^[a-z]{2}$/i.test(d.iso) ? d.iso.toUpperCase().replace(/./g, ch => String.fromCodePoint(127397 + ch.charCodeAt(0))) + ' ' : ''
   const host = d.website.replace(/^https?:\/\//i, '').replace(/^www\./i, '').split(/[/?#]/)[0], co = await company(host, d.company)
   const blocks: Block[] = [
-    { type: 'header', text: { type: 'plain_text', text: flag + 'Corridor request: ' + d.country, emoji: true } },
+    { type: 'header', text: { type: 'plain_text', text: flag(d.iso.toUpperCase()) + 'Corridor request: ' + d.country, emoji: true } },
     withLogo({ type: 'section', text: { type: 'mrkdwn', text: contact(d.name, d.company || host, d.email, d.website, d.phone) } }, host),
     { type: 'section', fields: [field('Flow', FLOWS[d.flow]), field('Monthly volume', esc(d.volume))] },
     ...profile(co, []),
