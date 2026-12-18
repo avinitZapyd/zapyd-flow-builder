@@ -735,7 +735,7 @@ leadForm.addEventListener('submit', async e => {
     if (msg) { leadError(msg); f.code.focus(); return }
     btn.setAttribute('aria-busy', 'true'); leadError(''); $('leadResend').disabled = true
     try {
-      await send({ kind: 'rates', name: f.name.value.trim(), company: f.company.value.trim(), email: f.email.value.trim(), phone: `+${cc.dial} ${f.phone.value.trim()}`, country: Z.cur().name, code, fax: f.fax.value, elapsed: Date.now() - leadAt })
+      await send({ kind: 'rates', name: f.name.value.trim(), company: f.company.value.trim(), email: f.email.value.trim(), phone: `+${cc.dial} ${f.phone.value.trim()}`, code, fax: f.fax.value, elapsed: Date.now() - leadAt })
       clearInterval(resendTimer); unlock()
     } catch (err) {
       if (['missing_fields', 'invalid_phone'].includes(err.message)) { resetCode(); setStep('more'); return leadError(LEAD_ERRORS[err.message]) }
